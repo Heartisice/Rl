@@ -1,0 +1,43 @@
+# Foundational RL Alignment Config (Colab T4 / L4 / A100 & Small CausalLM)
+# Default model `Qwen/Qwen2.5-0.5B-Instruct` uses < 3.5 GB VRAM across DPO, PPO, and GRPO.
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-0.5B-Instruct"
+  dtype: "bf16"                   # Automatically falls back to fp16 on T4 or fp32 on CPU
+  cache_dir: "hf_cache"
+
+output:
+  output_dir: "outputs"
+
+dpo:
+  learning_rate: 5.0e-6
+  num_steps: 20
+  batch_size: 4
+  beta: 0.1                       # KL temperature controlling strength of preference margin
+  max_seq_len: 192
+
+ppo:
+  learning_rate: 1.0e-5
+  num_steps: 15
+  batch_size: 4
+  ppo_epochs: 2                   # Reuse each sampled rollout batch for 2 gradient updates
+  max_prompt_len: 128
+  max_new_tokens: 64
+  temperature: 0.8
+  clip_eps: 0.2                   # PPO ratio clipping range [1 - eps, 1 + eps]
+  kl_ctl: 0.05                    # Per-token KL penalty coefficient against pi_ref
+  gamma: 1.0                      # Discount factor
+  gae_lambda: 0.95                # GAE bias-variance trade-off parameter
+  vf_coef: 0.5                    # Critic value loss weight
+
+grpo:
+  learning_rate: 1.0e-5
+  num_steps: 15
+  batch_size: 2                   # Number of distinct prompts B
+  group_size: 4                   # Number of sampled answers G per prompt (total B * G = 8)
+  ppo_epochs: 2
+  max_prompt_len: 128
+  max_new_tokens: 64
+  temperature: 0.8
+  clip_eps: 0.2
+  kl_beta: 0.04                   # Schulman k3 KL penalty coefficient
