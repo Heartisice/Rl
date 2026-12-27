@@ -1,0 +1,520 @@
+"""Industrial-grade multi-domain RLVR & Preference Dataset Suite (GSM8K + Countdown + Algebra).
+
+Builds reproducible, difficulty-graded training and held-out test benchmarks combining:
+1. `gsm8k`: Real human-written multi-step grade-school math word problems (`openai/gsm8k`),
+   parsing `#### <number>` ground-truth answers and transforming gold step-by-step solutions
+   into `<think>...</think><answer>...</answer>` Chain-of-Thought format.
+2. `countdown`: 4-number target arithmetic puzzles (generalized 24-point game) verified via an
+   exception-free recursive-descent expression parser (no `eval()`, no `try/except`).
+3. `algebra`: Multi-step symbolic linear equations, quadratic expansions, and modular arithmetic
+   with exact analytical step-by-step solutions.
+
+Also constructs rich paired DPO preference datasets `(prompt, chosen, rejected)` pairing verified
+step-by-step reasoning chains against realistic negative failure modes (calculation slips, operator
+flips, unverified direct guesses, and truncated/looping reasoning).
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+import importlib.util
+import random
+import re
+from typing import Any
+
+import torch
+
+_ANSWER_SPAN_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+_THINK_SPAN_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_NUMERIC_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+_GSM8K_GOLD_RE = re.compile(r"####\s*([-+]?[\d,]+(?:\.\d+)?)")
+_GSM8K_CALC_ANNOTATION_RE = re.compile(r"<<[^<>]*>>")
+_ARITH_CHARS_RE = re.compile(r"^[\d\s+\-*/()]+$")
+_ARITH_TOK_RE = re.compile(r"\d+|[+\-*/()]")
+
+SYSTEM_REASONING_PREFIX = (
+    "You are a precise mathematical reasoning assistant. First reason step by step inside "
+    "<think>...</think>, then write ONLY your final answer inside <answer>...</answer>.\n\n"
+)
+
+
+@dataclass
+class ReasoningProblem:
+    problem_id: str
+    domain: str                    # "gsm8k" | "countdown" | "algebra"
+    difficulty: int                # 1 (easy), 2 (medium), 3 (hard)
+    prompt: str
+    target_value: float
+    countdown_numbers: tuple[int, ...] = ()
+    gold_cot: str = ""
+    gold_answer_str: str = ""
+
+
+@dataclass
+class PreferencePair:
+    pair_id: str
+    domain: str
+    prompt: str
+    chosen: str
+    rejected: str
+
+
+@dataclass
+class VerificationOutcome:
+    rewards: torch.Tensor          # [N] shaped training reward
+    accuracies: torch.Tensor       # [N] strict 0.0 / 1.0 exact correctness
+    format_valid: torch.Tensor     # [N] 1.0 if both <think> and <answer> tags are well-formed
+
+
+class _SafeArithmeticEvaluator:
+    """Exception-free recursive-descent arithmetic parser over `+`, `-`, `*`, `/`, and `()`."""
+
+    def __init__(self, tokens: list[str]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+        self.ok = True
+        self.used_ints: list[int] = []
+
+    def peek(self) -> str | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def consume(self) -> str:
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def parse_expr(self) -> float:
+        val = self.parse_term()
+        while self.ok and self.peek() in {"+", "-"}:
+            op = self.consume()
+            rhs = self.parse_term()
+            val = (val + rhs) if op == "+" else (val - rhs)
+        return val
+
+    def parse_term(self) -> float:
+        val = self.parse_factor()
+        while self.ok and self.peek() in {"*", "/"}:
+            op = self.consume()
+            rhs = self.parse_factor()
+            if op == "*":
+                val *= rhs
+            else:
+                if abs(rhs) < 1e-12:
+                    self.ok = False
+                    return 0.0
+                val /= rhs
+        return val
+
+    def parse_factor(self) -> float:
+        tok = self.peek()
+        if tok is None:
+            self.ok = False
+            return 0.0
+        if tok == "-":
+            self.consume()
+            return -self.parse_factor()
+        if tok == "+":
+            self.consume()
+            return self.parse_factor()
+        if tok == "(":
+            self.consume()
+            val = self.parse_expr()
+            if self.peek() != ")":
+                self.ok = False
+                return 0.0
+            self.consume()
+            return val
+        if tok.isdigit():
+            self.consume()
+            num = int(tok)
+            self.used_ints.append(num)
+            return float(num)
+        self.ok = False
+        return 0.0
+
+
+def eval_safe_expr(expr: str) -> tuple[bool, float, list[int]]:
+    """Evaluate arithmetic expression string safely without `eval()` or `try/except`."""
+    cleaned = expr.strip()
+    if "=" in cleaned:
+        cleaned = cleaned.split("=", 1)[0].strip()
+    if not cleaned or not _ARITH_CHARS_RE.fullmatch(cleaned):
+        return False, 0.0, []
+    tokens = _ARITH_TOK_RE.findall(cleaned)
+    if not tokens:
+        return False, 0.0, []
+    parser = _SafeArithmeticEvaluator(tokens)
+    val = parser.parse_expr()
+    if not parser.ok or parser.pos != len(tokens) or not parser.used_ints:
+        return False, 0.0, []
+    return True, val, parser.used_ints
+
+
+def _format_problem_prompt(question_body: str) -> str:
+    return f"{SYSTEM_REASONING_PREFIX}Problem: {question_body}\nAssistant: "
+
+
+def generate_countdown_suite(count: int, seed: int) -> list[ReasoningProblem]:
+    """Generate solvable 4-number Countdown problems with analytical gold expressions."""
+    rng = random.Random(seed)
+    ops = ("+", "-", "*")
+    out: list[ReasoningProblem] = []
+
+    while len(out) < count:
+        nums = [rng.randint(2, 24) for _ in range(4)]
+        op1, op2, op3 = rng.choice(ops), rng.choice(ops), rng.choice(ops)
+
+        # Evaluate `((n0 op1 n1) op2 n2) op3 n3` and track step-by-step derivation
+        s1 = (nums[0] + nums[1]) if op1 == "+" else ((nums[0] - nums[1]) if op1 == "-" else (nums[0] * nums[1]))
+        s2 = (s1 + nums[2]) if op2 == "+" else ((s1 - nums[2]) if op2 == "-" else (s1 * nums[2]))
+        s3 = (s2 + nums[3]) if op3 == "+" else ((s2 - nums[3]) if op3 == "-" else (s2 * nums[3]))
+
+        if 15 <= s3 <= 240:
+            expr_str = f"(({nums[0]} {op1} {nums[1]}) {op2} {nums[2]}) {op3} {nums[3]}"
+            cot = (
+                f"We need to reach {s3} using {nums}.\n"
+                f"Step 1: {nums[0]} {op1} {nums[1]} = {s1}.\n"
+                f"Step 2: {s1} {op2} {nums[2]} = {s2}.\n"
+                f"Step 3: {s2} {op3} {nums[3]} = {s3}, which matches the target!"
+            )
+            shuffled = nums[:]
+            rng.shuffle(shuffled)
+            diff = 2 if s3 <= 100 else 3
+            question = (
+                f"Using each of the four numbers {shuffled} exactly once with +, -, *, / and "
+                f"parentheses, form an arithmetic expression equal to {s3}. Output ONLY the "
+                "arithmetic expression inside <answer>...</answer>."
+            )
+            out.append(
+                ReasoningProblem(
+                    problem_id=f"cd_{seed}_{len(out)}",
+                    domain="countdown",
+                    difficulty=diff,
+                    prompt=_format_problem_prompt(question),
+                    target_value=float(s3),
+                    countdown_numbers=tuple(shuffled),
+                    gold_cot=cot,
+                    gold_answer_str=expr_str,
+                )
+            )
+    return out
+
+
+def generate_algebra_suite(count: int, seed: int) -> list[ReasoningProblem]:
+    """Generate 3 families of multi-step algebraic & linear-equation word problems."""
+    rng = random.Random(seed)
+    out: list[ReasoningProblem] = []
+
+    for idx in range(count):
+        family = idx % 3
+        if family == 0:
+            # Difficulty 1: Difference-of-squares + affine offset
+            a = rng.randint(8, 35)
+            b = rng.randint(a + 3, 55)
+            c = rng.randint(11, 60)
+            s_plus = a + b
+            s_minus = b - a
+            prod = s_plus * s_minus
+            ans = prod + c
+            q = f"Evaluate the algebraic expression ({a} + {b}) * ({b} - {a}) + {c}."
+            cot = (
+                f"Step 1: Compute the first sum: {a} + {b} = {s_plus}.\n"
+                f"Step 2: Compute the difference: {b} - {a} = {s_minus}.\n"
+                f"Step 3: Multiply them: {s_plus} * {s_minus} = {prod}.\n"
+                f"Step 4: Add {c}: {prod} + {c} = {ans}."
+            )
+            diff = 1
+        elif family == 1:
+            # Difficulty 2: Linear equation solving `k * x + b = m * x + d`
+            x_val = rng.randint(-15, 28)
+            m = rng.randint(2, 7)
+            k = m + rng.randint(2, 6)
+            b = rng.randint(-30, 40)
+            d = (k - m) * x_val + b
+            q = f"Solve for the integer x in the linear equation: {k}x + ({b}) = {m}x + ({d})."
+            cot = (
+                f"Step 1: Subtract {m}x from both sides: ({k} - {m})x + ({b}) = {d} => {k - m}x + ({b}) = {d}.\n"
+                f"Step 2: Subtract ({b}) from both sides: {k - m}x = {d} - ({b}) = {d - b}.\n"
+                f"Step 3: Divide by {k - m}: x = {d - b} / {k - m} = {x_val}."
+            )
+            ans = x_val
+            diff = 2
+        else:
+            # Difficulty 3: Multi-rate sequence / arithmetic progression sum + multiplier
+            n_terms = rng.randint(5, 12)
+            first = rng.randint(3, 15)
+            step_d = rng.randint(2, 7)
+            last = first + (n_terms - 1) * step_d
+            seq_sum = n_terms * (first + last) // 2
+            mult = rng.randint(2, 5)
+            offset = rng.randint(10, 45)
+            ans = seq_sum * mult - offset
+            q = (
+                f"An arithmetic sequence has {n_terms} terms starting at {first} with common "
+                f"difference {step_d}. Find {mult} times the sum of all {n_terms} terms, minus {offset}."
+            )
+            cot = (
+                f"Step 1: Find the {n_terms}-th term: {first} + ({n_terms} - 1) * {step_d} = {last}.\n"
+                f"Step 2: Sum of the sequence: {n_terms} * ({first} + {last}) / 2 = {seq_sum}.\n"
+                f"Step 3: Multiply by {mult} and subtract {offset}: {seq_sum} * {mult} - {offset} = {ans}."
+            )
+            diff = 3
+
+        out.append(
+            ReasoningProblem(
+                problem_id=f"alg_{seed}_{idx}",
+                domain="algebra",
+                difficulty=diff,
+                prompt=_format_problem_prompt(q),
+                target_value=float(ans),
+                gold_cot=cot,
+                gold_answer_str=str(ans),
+            )
+        )
+    return out
+
+
+def load_gsm8k_problems(
+    split: str,
+    max_items: int,
+    seed: int,
+    cache_dir: str | None = None,
+) -> list[ReasoningProblem]:
+    """Load real `openai/gsm8k` problems and parse `#### <number>` ground-truth answers."""
+    if max_items <= 0 or importlib.util.find_spec("datasets") is None:
+        return []
+    from datasets import load_dataset
+
+    ds = load_dataset("openai/gsm8k", "main", split=split, cache_dir=cache_dir)
+    indices = list(range(len(ds)))
+    rng = random.Random(seed)
+    rng.shuffle(indices)
+
+    problems: list[ReasoningProblem] = []
+    for raw_i in indices:
+        if len(problems) >= max_items:
+            break
+        row = ds[raw_i]
+        q_text = str(row["question"]).strip()
+        a_text = str(row["answer"]).strip()
+        gold_match = _GSM8K_GOLD_RE.search(a_text)
+        if gold_match is None:
+            continue
+        num_str = gold_match.group(1).replace(",", "")
+        if not _NUMERIC_RE.fullmatch(num_str):
+            continue
+        target_val = float(num_str)
+
+        reasoning_part = a_text.split("####", 1)[0].strip()
+        clean_cot = _GSM8K_CALC_ANNOTATION_RE.sub("", reasoning_part)
+        n_lines = max(len([ln for ln in clean_cot.splitlines() if ln.strip()]), 1)
+        diff = 1 if n_lines <= 2 else (2 if n_lines <= 4 else 3)
+        ans_clean = str(int(target_val)) if abs(target_val - round(target_val)) < 1e-6 else num_str
+
+        problems.append(
+            ReasoningProblem(
+                problem_id=f"gsm8k_{split}_{raw_i}",
+                domain="gsm8k",
+                difficulty=diff,
+                prompt=_format_problem_prompt(q_text),
+                target_value=target_val,
+                gold_cot=clean_cot,
+                gold_answer_str=ans_clean,
+            )
+        )
+    return problems
+
+
+def build_reasoning_splits(
+    ds_cfg: dict[str, Any],
+    cache_dir: str | None = None,
+    synthetic_tiny: bool = False,
+) -> tuple[list[ReasoningProblem], list[ReasoningProblem]]:
+    """Construct curriculum-ordered `(train_problems, test_problems)` across GSM8K, Countdown, Algebra."""
+    seed = int(ds_cfg.get("seed", 42))
+    if synthetic_tiny:
+        train_p = generate_algebra_suite(24, seed=seed) + generate_countdown_suite(12, seed=seed + 1)
+        test_p = generate_algebra_suite(8, seed=seed + 100) + generate_countdown_suite(4, seed=seed + 200)
+        return train_p, test_p
+
+    n_gsm_train = int(ds_cfg.get("gsm8k_train_count", 1200))
+    n_cd_train = int(ds_cfg.get("countdown_train_count", 600))
+    n_alg_train = int(ds_cfg.get("algebra_train_count", 600))
+
+    n_gsm_test = int(ds_cfg.get("gsm8k_test_count", 120))
+    n_cd_test = int(ds_cfg.get("countdown_test_count", 60))
+    n_alg_test = int(ds_cfg.get("algebra_test_count", 60))
+
+    gsm_train = load_gsm8k_problems("train", n_gsm_train, seed=seed, cache_dir=cache_dir)
+    gsm_test = load_gsm8k_problems("test", n_gsm_test, seed=seed + 7, cache_dir=cache_dir)
+
+    cd_train = generate_countdown_suite(n_cd_train, seed=seed + 101)
+    cd_test = generate_countdown_suite(n_cd_test, seed=seed + 9001)
+
+    alg_train = generate_algebra_suite(n_alg_train, seed=seed + 202)
+    alg_test = generate_algebra_suite(n_alg_test, seed=seed + 9501)
+
+    all_train = gsm_train + cd_train + alg_train
+    rng = random.Random(seed)
+    rng.shuffle(all_train)
+
+    if bool(ds_cfg.get("curriculum_order", True)):
+        # 3-stage curriculum: easy/medium problems early, interleaved full mix in the second half
+        cutoff = len(all_train) // 2
+        first_half = sorted(all_train[:cutoff], key=lambda p: p.difficulty)
+        second_half = all_train[cutoff:]
+        all_train = first_half + second_half
+
+    all_test = gsm_test + cd_test + alg_test
+    return all_train, all_test
+
+
+def build_dpo_preference_splits(
+    train_problems: list[ReasoningProblem],
+    val_count: int = 200,
+    seed: int = 42,
+) -> tuple[list[PreferencePair], list[PreferencePair]]:
+    """Construct `(train_pairs, val_pairs)` pairing gold `<think>...<answer>` chains vs realistic corruptions."""
+    rng = random.Random(seed)
+    all_pairs: list[PreferencePair] = []
+
+    for idx, prob in enumerate(train_problems):
+        chosen = f"<think>\n{prob.gold_cot}\n</think>\n<answer>{prob.gold_answer_str}</answer>"
+        mode = idx % 4
+
+        if prob.domain == "countdown" and len(prob.countdown_numbers) >= 4:
+            n0, n1, n2, n3 = prob.countdown_numbers[:4]
+            wrong_expr = f"{n0} + {n1} + {n2} + {n3}"
+            if abs((n0 + n1 + n2 + n3) - prob.target_value) < 1e-5:
+                wrong_expr = f"({n0} * {n1}) + {n2} - {n3}"
+            if mode == 0:
+                rejected = (
+                    f"<think>\nLet me try adding the numbers directly: {wrong_expr}.\n</think>\n"
+                    f"<answer>{wrong_expr}</answer>"
+                )
+            elif mode == 1:
+                # Forbidden number reuse error
+                bad_reuse = f"({n0} * {n0}) + {n1} + {n2}"
+                rejected = (
+                    f"<think>\nMultiply {n0} by itself and add {n1}, {n2}.\n</think>\n"
+                    f"<answer>{bad_reuse}</answer>"
+                )
+            elif mode == 2:
+                rejected = f"I think the expression is roughly {wrong_expr} without checking."
+            else:
+                rejected = f"<think>\n{prob.gold_cot[:48]}... wait I am stuck.\n</think>\n<answer>{n0} + {n1}</answer>"
+        else:
+            delta = rng.choice([-15, -7, -3, 4, 9, 18])
+            wrong_num = int(round(prob.target_value)) + delta
+            cot_lines = [ln for ln in prob.gold_cot.splitlines() if ln.strip()]
+            prefix_cot = "\n".join(cot_lines[:-1]) if len(cot_lines) > 1 else "Let us compute step by step."
+
+            if mode == 0:
+                # Plausible CoT with final-step arithmetic slip
+                rejected = (
+                    f"<think>\n{prefix_cot}\nCombining the last step gives {wrong_num}.\n</think>\n"
+                    f"<answer>{wrong_num}</answer>"
+                )
+            elif mode == 1:
+                # Unverified guess lacking structured <think>/<answer> format
+                rejected = f"The answer is probably {wrong_num}."
+            elif mode == 2:
+                # Sign / factor error with verbose repetitive tail
+                rejected = (
+                    f"<think>\n{prefix_cot}\nWait, multiplying instead of adding gives {wrong_num}. "
+                    f"Yes, {wrong_num}, definitely {wrong_num}.\n</think>\n<answer>{wrong_num}</answer>"
+                )
+            else:
+                # Correct reasoning but malformed missing <answer> tag
+                rejected = f"<think>\n{prob.gold_cot}\n</think>\nFinal result = {wrong_num}"
+
+        all_pairs.append(
+            PreferencePair(
+                pair_id=f"pref_{prob.problem_id}",
+                domain=prob.domain,
+                prompt=prob.prompt,
+                chosen=chosen,
+                rejected=rejected,
+            )
+        )
+
+    rng.shuffle(all_pairs)
+    actual_val = min(val_count, max(len(all_pairs) // 8, 1))
+    val_pairs = all_pairs[:actual_val]
+    tr_pairs = all_pairs[actual_val:]
+    return tr_pairs, val_pairs
+
+
+def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[float, bool, bool]:
+    """Score one completion: returns `(shaped_reward, is_exact_correct, is_format_valid)`."""
+    think_match = _THINK_SPAN_RE.search(completion)
+    ans_matches = _ANSWER_SPAN_RE.findall(completion)
+
+    has_think = think_match is not None and len(think_match.group(1).strip()) >= 8
+    has_ans = len(ans_matches) >= 1
+    format_ok = has_think and has_ans
+
+    reward = 0.0
+    if has_think:
+        reward += 0.08
+    if not has_ans:
+        # Mild partial signal on tiny synthetic runs so random exploration still sees non-zero variance
+        digit_bonus = 0.005 * min(sum(ch.isdigit() for ch in completion), 4)
+        return reward + digit_bonus, False, False
+
+    ans_body = ans_matches[-1].strip()
+    reward += 0.12
+
+    # Mild penalty if the model spams multiple `<answer>` tags instead of stopping cleanly
+    if len(ans_matches) > 1:
+        reward -= 0.05
+
+    if prob.domain == "countdown":
+        valid, val, used_ints = eval_safe_expr(ans_body)
+        if valid:
+            reward += 0.10
+            if Counter(used_ints) == Counter(prob.countdown_numbers):
+                reward += 0.20
+                if abs(val - prob.target_value) < 1e-5:
+                    return reward + 1.0, True, format_ok
+                # Smooth proximity bonus when valid numbers get close to target
+                dist = abs(val - prob.target_value)
+                if dist <= 10.0:
+                    reward += 0.10 * (1.0 - dist / 10.0)
+        return reward, False, format_ok
+
+    # GSM8K & Algebra: verify numeric value inside `<answer>...</answer>`
+    nums = _NUMERIC_RE.findall(ans_body.replace(",", ""))
+    if nums:
+        pred_val = float(nums[-1])
+        if abs(pred_val - prob.target_value) < 1e-4:
+            return reward + 1.0, True, format_ok
+    return reward, False, format_ok
+
+
+def score_reasoning_batch(
+    problems: list[ReasoningProblem],
+    completions: list[str],
+    group_size: int = 1,
+) -> VerificationOutcome:
+    """Batch verifier returning shaped rewards, strict 0/1 accuracies, and format compliance."""
+    assert len(completions) == len(problems) * group_size, (
+        f"Expected {len(problems) * group_size} completions, got {len(completions)}"
+    )
+    rewards: list[float] = []
+    accs: list[float] = []
+    formats: list[float] = []
+
+    for idx, comp in enumerate(completions):
+        prob = problems[idx // group_size]
+        r, exact, fmt = verify_single_response(prob, comp)
+        rewards.append(r)
+        accs.append(1.0 if exact else 0.0)
+        formats.append(1.0 if fmt else 0.0)
+
+    return VerificationOutcome(
+        rewards=torch.tensor(rewards, dtype=torch.float32),
+        accuracies=torch.tensor(accs, dtype=torch.float32),
+        format_valid=torch.tensor(formats, dtype=torch.float32),
+    )

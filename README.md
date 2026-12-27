@@ -1,16 +1,18 @@
-# RL — 大模型强化学习与对齐基础算法（DPO / PPO / GRPO）
+# RL — 大模型强化学习与对齐（基础教学 & 工业级 A100 多领域训练评测套件）
 
-从零用最直观的原生 PyTorch 实现大模型后训练（Post-Training）三大核心算法：**DPO**、**PPO** 与 **GRPO**。默认使用轻量级小模型 `Qwen/Qwen2.5-0.5B-Instruct`（显存占用 `< 3.5 GB`，免费版 Colab T4 或 Colab Pro L4/A100 均可在 1~2 分钟内跑完），同时支持 `--synthetic-tiny` 在本地 CPU 上 2 秒跑通单步断点调试。
+本仓库同时提供**双尺度（Dual-Scale）**的大模型后训练实现：
+1. **基础原理快速入门（`configs/default.yaml`）**：基于 `Qwen/Qwen2.5-0.5B-Instruct`（显存 `< 3.5 GB`，2 分钟跑完）或 `--synthetic-tiny`（本地 CPU 2 秒调试），直观理解 **DPO**、**PPO** 与 **GRPO** 核心公式。
+2. **工业级 A100 多领域训练与评测套件（`configs/industrial_a100.yaml`）**：基于 **`Qwen/Qwen2.5-3B-Instruct` + 7 模块全线性层 LoRA（`r=32, alpha=64`）+ 零额外显存 Ref 切换**，在 **2,400 道多领域推理训练集（真实 `GSM8K` + `Countdown` + 多步代数方程）** 上开展长程训练，并在 **240 道未见测试集** 上定期评估 `Pass@1` 曲线并上报 SwanLab。
 
 ---
 
-## 1. 三大算法核心思想一眼对比
+## 1. 三大算法工业级机制一览
 
-| 算法 | 源码文件 | 是否在线采样 (Rollout) | 需要哪些模型常驻显存？ | 优势 / 损失核心思想 |
-| :--- | :--- | :---: | :--- | :--- |
-| **DPO** | `src/dpo.py` | ❌ 离线偏好对 `(chosen, rejected)` | `Policy` + `Ref`（2个） | 把策略本身当隐式奖励模型 $r = \beta \log \frac{\pi_\theta}{\pi_{\text{ref}}}$，直接拉大好回答与差回答的概率比差值。 |
-| **PPO** | `src/ppo.py` | ✅ 在线采样（每题 1 条） | `Actor` + `Critic (Value Head)` + `Ref`（+ Reward） | 每个 Token 位置给 KL 惩罚，句末给任务奖励，靠 **Critic 价值网络 + GAE 逆序递推** 估计每个词的优势 $A_t$。 |
-| **GRPO** | `src/grpo.py` | ✅ 在线组采样（每题 $G$ 条） | `Policy` + `Ref`（**砍掉 Critic!**） | 同一道题并行采样 $G$ 条回答，直接用**同组平均分和标准差** $A_i = \frac{r_i - \mu_G}{\sigma_G + \epsilon}$ 替代 Critic 网络，省显存且更稳。 |
+| 算法 | 源码入口 | 工业级增强特性（`industrial_a100.yaml`） |
+| :--- | :--- | :--- |
+| **DPO + RPO-SFT** | `src/dpo.py` | 2,200 对真实思维链正负偏好对 + 200 对验证集、**cDPO 标签平滑**、**RPO 长度归一化 SFT 锚点损失**（防止长训对数概率坍缩）、分块序列 Logprobs、零显存 LoRA Ref 切换。 |
+| **Curriculum PPO** | `src/ppo.py` | 3 阶段难度课程学习、**双层 MLP 浮点价值头（独立高学习率）**、**Critic 预热阶段（`critic_warmup_steps`）**、**PPO 裁剪价值损失**、**自适应 KL 控制器** 与 GAE 广义优势估计。 |
+| **GRPO / DAPO** | `src/grpo.py` | 大组采样（$B=6, G=8 \rightarrow 48$ 条轨迹/步）、**`</answer>` 动态早停截断**、**DAPO 非对称裁剪（`[0.80, 1.28]`）**、**零方差废组动态过滤** 与全局有效 Token 归一化。 |
 
 ---
 
@@ -19,15 +21,22 @@
 ```text
 RL/
 ├── configs/
-│   └── default.yaml              # Qwen2.5-0.5B 及 DPO / PPO / GRPO 基础超参
+│   ├── default.yaml              # 0.5B 快速入门配置（T4 / L4 / A100 通用）
+│   └── industrial_a100.yaml      # 3B 工业级 A100 多领域长训与评测配置
+├── docs/
+│   └── A100_INDUSTRIAL_REPORT.md # A100 实测多领域 Pass@1 对比实验报告（训练后自动编译生成）
 ├── notebooks/
-│   └── colab_tutorial.ipynb      # Google Colab 一键拉取并依次运行三大算法对比教程
+│   └── colab_tutorial.ipynb      # Google Colab 交互式教程
 ├── src/
 │   ├── __init__.py
-│   ├── common.py                 # 小模型加载、自回归 Logprobs 错位对齐、批量采样与内置算术/偏好小数据集
-│   ├── dpo.py                    # DPO 从零实现（隐式奖励差值与偏好准确率追踪）
-│   ├── ppo.py                    # RLHF-PPO 从零实现（ActorCritic 价值头、Token 级 KL 塑形、GAE 递推）
-│   └── grpo.py                   # GRPO 从零实现（Group 采样、组内标准化优势、Schulman k3 KL）
+│   ├── common.py                 # 模型加载、分块 Logprobs、带 </answer> 早停的分批采样
+│   ├── datasets_industrial.py    # GSM8K + Countdown + 多步代数数据集构建与无 eval() 安全校验器
+│   ├── evaluator.py              # 240 道多领域测试集批量贪心 Pass@1 评估器
+│   ├── tracker.py                # 余弦退火预热调度、7 模块 LoRA 封装与 SwanLab (Cloud/Local) 追踪器
+│   ├── dpo.py                    # DPO / RPO 训练器
+│   ├── ppo.py                    # Curriculum PPO 训练器
+│   ├── grpo.py                   # GRPO / DAPO 训练器
+│   └── run_campaign.py           # 分阶段编排运行与对比实验报告自动生成器
 ├── .gitignore
 ├── GEMINI.md
 ├── README.md
@@ -38,20 +47,19 @@ RL/
 
 ## 3. 快速运行
 
-### 方式 A：Google Colab 运行真实 `Qwen2.5-0.5B-Instruct`
-在 Colab 中打开 `notebooks/colab_tutorial.ipynb` 依次点击运行即可，或在终端执行：
+### 工业级 A100 完整基准训练与评测
 
 ```bash
 pip install -r requirements.txt
-python -m src.dpo  --config configs/default.yaml
-python -m src.ppo  --config configs/default.yaml
-python -m src.grpo --config configs/default.yaml
+python -m src.run_campaign --config configs/industrial_a100.yaml --stage all --swanlab
 ```
 
-### 方式 B：本地 CPU 零下载 2 秒调试（无需 GPU、无需下载权重）
+也可按阶段独立执行：`--stage base_eval`、`--stage dpo`、`--stage ppo`、`--stage grpo`、`--stage report`。
+
+### 本地零下载 CPU 极速验证
 
 ```bash
-python -m src.dpo  --config configs/default.yaml --synthetic-tiny --steps 5
+python -m src.dpo  --config configs/default.yaml --synthetic-tiny --steps 4
 python -m src.ppo  --config configs/default.yaml --synthetic-tiny --steps 3
 python -m src.grpo --config configs/default.yaml --synthetic-tiny --steps 3
 ```

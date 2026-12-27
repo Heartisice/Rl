@@ -1,0 +1,113 @@
+# Industrial-Scale Multi-Domain RL Post-Training Benchmark (NVIDIA A100 40GB / 80GB)
+# Model: Qwen/Qwen2.5-3B-Instruct (BF16 + SDPA FlashAttention + 7-Module LoRA r=32, alpha=64)
+# Train Set: 2,400 Reasoning Problems (1,200 GSM8K + 600 Countdown + 600 Multi-Step Algebra)
+# Held-Out Test Set: 240 Unseen Problems (120 GSM8K Test + 60 Countdown Test + 60 Algebra Test)
+
+industrial:
+  enabled: true
+  swanlab_project: "RL-Industrial-A100-3B"
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-3B-Instruct"
+  dtype: "bf16"
+  attn_implementation: "sdpa"
+  cache_dir: "hf_cache"
+
+lora:
+  enabled: true
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  gradient_checkpointing: false
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+dataset:
+  seed: 42
+  curriculum_order: true
+  gsm8k_train_count: 1200
+  countdown_train_count: 600
+  algebra_train_count: 600
+  gsm8k_test_count: 120
+  countdown_test_count: 60
+  algebra_test_count: 60
+  dpo_val_count: 200
+
+evaluation:
+  eval_batch_size: 32
+  max_prompt_len: 224
+  max_new_tokens: 256
+
+output:
+  output_dir: "outputs/industrial_a100"
+  save_checkpoints: true
+
+dpo:
+  learning_rate: 2.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 320
+  batch_size: 8
+  grad_accum_steps: 2
+  beta: 0.10
+  label_smoothing: 0.03
+  sft_alpha: 0.05
+  max_seq_len: 448
+  logprob_chunk_size: 4
+  log_every: 10
+  eval_every: 80
+
+ppo:
+  learning_rate: 8.0e-6
+  critic_learning_rate: 5.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 160
+  critic_warmup_steps: 12
+  batch_size: 16
+  micro_batch_size: 4
+  gen_batch_size: 32
+  ppo_epochs: 2
+  max_prompt_len: 224
+  max_new_tokens: 256
+  temperature: 0.85
+  clip_eps: 0.20
+  vf_clip: 0.50
+  kl_ctl: 0.04
+  target_kl: 0.15
+  adaptive_kl: true
+  gamma: 1.0
+  gae_lambda: 0.95
+  vf_coef: 0.50
+  logprob_chunk_size: 4
+  log_every: 5
+  eval_every: 40
+
+grpo:
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 180
+  batch_size: 6
+  group_size: 8
+  micro_batch_size: 8
+  gen_batch_size: 48
+  ppo_epochs: 2
+  max_prompt_len: 224
+  max_new_tokens: 256
+  temperature: 0.90
+  clip_eps: 0.20
+  clip_eps_high: 0.28
+  kl_beta: 0.02
+  norm_adv_by_std: true
+  filter_zero_std_groups: true
+  logprob_chunk_size: 4
+  log_every: 5
+  sample_log_every: 15
+  eval_every: 45
