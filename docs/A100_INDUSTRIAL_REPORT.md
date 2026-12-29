@@ -19,9 +19,10 @@
 
 ## 3. SwanLab Telemetry & Hardware Utilization
 
-- **DPO** (`dpo-rpo-t4-qwen2.5-1.5b-base`): `320` steps | Peak PyTorch VRAM = `4363 MB` | SwanLab: (Local swanlog archive ready for `swanlab sync`: mode=local)
-- **PPO** (`ppo-curriculum-t4-qwen2.5-1.5b-base`): `160` steps | Peak PyTorch VRAM = `3981 MB` | SwanLab: (Local swanlog archive ready for `swanlab sync`: mode=local)
-- **GRPO** (`grpo-dapo-t4-qwen2.5-1.5b-base`): `180` steps | Peak PyTorch VRAM = `4155 MB` | SwanLab: (Local swanlog archive ready for `swanlab sync`: mode=local)
+- **SwanLab Project Overview**: https://swanlab.cn/@Heartisice/RL-Industrial-Base-3B
+- **DPO** (`dpo-rpo-t4-qwen2.5-1.5b-base`): `320` steps | Peak PyTorch VRAM = `4363 MB` | SwanLab: https://swanlab.cn/@Heartisice/RL-Industrial-Base-3B/runs/zxkkbzzs
+- **PPO** (`ppo-curriculum-t4-qwen2.5-1.5b-base`): `160` steps | Peak PyTorch VRAM = `3981 MB` | SwanLab: https://swanlab.cn/@Heartisice/RL-Industrial-Base-3B/runs/ov0232c0
+- **GRPO** (`grpo-dapo-t4-qwen2.5-1.5b-base`): `180` steps | Peak PyTorch VRAM = `4155 MB` | SwanLab: https://swanlab.cn/@Heartisice/RL-Industrial-Base-3B/runs/huwvjf90
 
 ## 4. Qualitative Before-vs-After Reasoning Showcase (Same Unseen Test Problems)
 
