@@ -1,14 +1,14 @@
-# Industrial-Scale Multi-Domain RL Post-Training Benchmark (NVIDIA A100 40GB / 80GB)
-# Model: Qwen/Qwen2.5-3B-Instruct (BF16 + SDPA FlashAttention + 7-Module LoRA r=32, alpha=64)
+# Industrial-Scale Multi-Domain RL Post-Training Benchmark (Pure Base Model R1-Zero Style)
+# Model: Qwen/Qwen2.5-3B (Pure Pretrained Base Model, BF16 + SDPA + 7-Module LoRA r=32, alpha=64)
 # Train Set: 2,400 Reasoning Problems (1,200 GSM8K + 600 Countdown + 600 Multi-Step Algebra)
 # Held-Out Test Set: 240 Unseen Problems (120 GSM8K Test + 60 Countdown Test + 60 Algebra Test)
 
 industrial:
   enabled: true
-  swanlab_project: "RL-Industrial-A100-3B"
+  swanlab_project: "RL-Industrial-Base-3B"
 
 model:
-  model_name_or_path: "Qwen/Qwen2.5-3B-Instruct"
+  model_name_or_path: "Qwen/Qwen2.5-3B"
   dtype: "bf16"
   attn_implementation: "sdpa"
   cache_dir: "hf_cache"

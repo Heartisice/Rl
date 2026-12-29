@@ -1,8 +1,9 @@
-"""Stage-Checkpointed Industrial Benchmark Campaign Runner & Markdown Report Compiler.
+"""Stage-Checkpointed Industrial Benchmark Campaign Runner & Before-vs-After Report Compiler.
 
-Executes individual stages (`base_eval`, `dpo`, `ppo`, `grpo`, `report`) or `all` in clean
-isolated processes/calls, writing durable JSON metrics and compiling a publication-style
-comparative Markdown report across GSM8K, Countdown, and Multi-Step Algebra.
+Executes individual stages (`base_eval`, `dpo`, `ppo`, `grpo`, `report`) or `all` on a pure
+pretrained Base model (`Qwen/Qwen2.5-3B`), recording both quantitative `Pass@1` gains (strict
+`<answer>` + lenient extracted-number baseline) and side-by-side Before-vs-After qualitative
+reasoning outputs across unseen GSM8K, Countdown, and Multi-Step Algebra problems.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from src.ppo import run_ppo
 
 
 def run_base_eval(cfg: dict[str, Any], out_dir: Path, synthetic_tiny: bool = False) -> Path:
-    """Evaluate unmodified base `Qwen2.5-3B-Instruct` zero-shot `Pass@1` on the held-out test set."""
+    """Evaluate untrained pure Base model zero-shot `Pass@1` BEFORE any post-training."""
     model_cfg = cfg["model"]
     eval_cfg = cfg.get("evaluation", {})
     _, test_problems = build_reasoning_splits(
@@ -33,7 +34,7 @@ def run_base_eval(cfg: dict[str, Any], out_dir: Path, synthetic_tiny: bool = Fal
     )
     model, tokenizer, device = load_model_and_tokenizer(model_cfg, synthetic_tiny=synthetic_tiny)
     print(
-        f"=== Running Zero-Shot Base Model Evaluation ({len(test_problems)} test problems, device={device}) ===",
+        f"=== Running Pre-Training Zero-Shot Base Evaluation ({len(test_problems)} unseen test problems, device={device}) ===",
         flush=True,
     )
     res = evaluate_reasoning_suite(
@@ -46,7 +47,8 @@ def run_base_eval(cfg: dict[str, Any], out_dir: Path, synthetic_tiny: bool = Fal
     )
     m = res["metrics"]
     print(
-        f"[Base Zero-Shot] overall_pass@1={m['eval/overall_pass_at_1']:.2%} | "
+        f"[Untrained Base Model] strict_pass@1={m['eval/overall_pass_at_1']:.2%} | "
+        f"lenient_pass@1={m.get('eval/lenient_pass_at_1', 0.0):.2%} | "
         f"gsm8k={m.get('eval/gsm8k_pass_at_1', 0.0):.2%} | "
         f"countdown={m.get('eval/countdown_pass_at_1', 0.0):.2%} | "
         f"algebra={m.get('eval/algebra_pass_at_1', 0.0):.2%} | "
@@ -64,7 +66,7 @@ def run_base_eval(cfg: dict[str, Any], out_dir: Path, synthetic_tiny: bool = Fal
 
 
 def compile_markdown_report(cfg: dict[str, Any], out_dir: Path, report_path: Path) -> Path:
-    """Compile `base_eval.json`, `dpo_metrics.json`, `ppo_metrics.json`, and `grpo_metrics.json` into Markdown."""
+    """Compile Before-vs-After quantitative tables, progression curves, and qualitative reasoning showcase."""
     base_data = json.loads((out_dir / "base_eval.json").read_text(encoding="utf-8")) if (out_dir / "base_eval.json").exists() else {}
     dpo_data = json.loads((out_dir / "dpo_metrics.json").read_text(encoding="utf-8")) if (out_dir / "dpo_metrics.json").exists() else {}
     ppo_data = json.loads((out_dir / "ppo_metrics.json").read_text(encoding="utf-8")) if (out_dir / "ppo_metrics.json").exists() else {}
@@ -81,78 +83,115 @@ def compile_markdown_report(cfg: dict[str, Any], out_dir: Path, report_path: Pat
         return max(ev_list, key=lambda r: float(r.get("eval/overall_pass_at_1", 0.0)))
 
     b_m = base_data.get("metrics", {})
+    base_strict = float(b_m.get("eval/overall_pass_at_1", 0.0))
     d_last, d_best = latest_eval(dpo_data), best_eval(dpo_data)
     p_last, p_best = latest_eval(ppo_data), best_eval(ppo_data)
     g_last, g_best = latest_eval(grpo_data), best_eval(grpo_data)
 
     model_name = cfg["model"]["model_name_or_path"]
+    gpu_label = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     lines = [
-        f"# Industrial A100 RL Alignment & Reasoning Benchmark Report (`{model_name}`)",
+        f"# Pure Base Model Post-Training Benchmark Report (`{model_name}` on `{gpu_label}`)",
         "",
-        "## 1. Held-Out Multi-Domain Test Set `Pass@1` Comparison (240 Unseen Problems)",
+        f"> **Before vs. After Experimental Design (DeepSeek-R1-Zero Paradigm)**: Executed on **`{gpu_label}`** starting from the **unmodified pretrained Base model `{model_name}`** (zero prior SFT/RLHF), comparing **Untrained Base (Step 0)** against **DPO+RPO**, **Curriculum PPO**, and **GRPO/DAPO** on the exact same **240 unseen test problems** (`120 GSM8K` + `60 Countdown` + `60 Multi-Step Algebra`).",
         "",
-        "| Method | Overall `Pass@1` (Final / Peak) | `GSM8K` Test | `Countdown` Test | `Algebra` Test | Format `<think>+<answer>` | Avg Tokens |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | ---: |",
+        "## 1. Before-vs-After Held-Out Test Benchmark (`Pass@1` on 240 Unseen Problems)",
+        "",
+        "| Stage / Method | Strict `<answer>` `Pass@1` ($\\Delta$ vs Base) | Lenient `Pass@1` | `GSM8K` | `Countdown` | `Algebra` | `<think>+<answer>` Format |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     if b_m:
         lines.append(
-            f"| **Base Zero-Shot** (`{Path(model_name).name}`) | "
-            f"{b_m.get('eval/overall_pass_at_1', 0.0):.2%} | "
+            f"| **Before Training: Base Zero-Shot** (`{Path(model_name).name}`) | "
+            f"`{base_strict:.2%}` (Baseline) | "
+            f"`{b_m.get('eval/lenient_pass_at_1', 0.0):.2%}` | "
             f"{b_m.get('eval/gsm8k_pass_at_1', 0.0):.2%} | "
             f"{b_m.get('eval/countdown_pass_at_1', 0.0):.2%} | "
             f"{b_m.get('eval/algebra_pass_at_1', 0.0):.2%} | "
-            f"{b_m.get('eval/format_compliance', 0.0):.2%} | "
-            f"{b_m.get('eval/mean_response_tokens', 0.0):.1f} |"
+            f"{b_m.get('eval/format_compliance', 0.0):.2%} |"
         )
 
     for label, last_m, best_m in (
-        ("**DPO + RPO-SFT** (Offline 2,200 Pairs)", d_last, d_best),
-        ("**Curriculum PPO** (MLP Critic + Warmup + GAE)", p_last, p_best),
-        ("**GRPO / DAPO** ($B=6, G=8$, Clip-Higher + DynFilter)", g_last, g_best),
+        ("**After DPO + RPO-SFT** (Offline Pairs)", d_last, d_best),
+        ("**After Curriculum PPO** (MLP Critic + Warmup + GAE)", p_last, p_best),
+        ("**After GRPO / DAPO** (Group Rollout + Clip-Higher)", g_last, g_best),
     ):
         if last_m:
+            cur_s = float(last_m.get("eval/overall_pass_at_1", 0.0))
+            peak_s = float(best_m.get("eval/overall_pass_at_1", 0.0))
+            delta = cur_s - base_strict
             lines.append(
                 f"| {label} | "
-                f"**{last_m.get('eval/overall_pass_at_1', 0.0):.2%}** (Peak {best_m.get('eval/overall_pass_at_1', 0.0):.2%}) | "
+                f"**{cur_s:.2%}** (`{delta:+.2%}`, Peak `{peak_s:.2%}`) | "
+                f"`{last_m.get('eval/lenient_pass_at_1', 0.0):.2%}` | "
                 f"{last_m.get('eval/gsm8k_pass_at_1', 0.0):.2%} | "
                 f"{last_m.get('eval/countdown_pass_at_1', 0.0):.2%} | "
                 f"{last_m.get('eval/algebra_pass_at_1', 0.0):.2%} | "
-                f"{last_m.get('eval/format_compliance', 0.0):.2%} | "
-                f"{last_m.get('eval/mean_response_tokens', 0.0):.1f} |"
+                f"{last_m.get('eval/format_compliance', 0.0):.2%} |"
             )
 
-    lines.extend(["", "## 2. SwanLab Experiment Links & Training Telemetry", ""])
+    lines.extend(["", "## 2. Step-by-Step Test `Pass@1` Progression (From Step 0 Base to Final)", ""])
+    for name, bundle in (("DPO", dpo_data), ("PPO", ppo_data), ("GRPO", grpo_data)):
+        ev_hist = bundle.get("eval_history", [])
+        if ev_hist:
+            pts = " $\\rightarrow$ ".join(
+                f"Step {int(r['step'])}: `{r.get('eval/overall_pass_at_1', 0.0):.2%}`" for r in ev_hist
+            )
+            lines.append(f"- **{name}**: {pts}")
+
+    lines.extend(["", "## 3. SwanLab Telemetry & Hardware Utilization", ""])
     for name, bundle in (("DPO", dpo_data), ("PPO", ppo_data), ("GRPO", grpo_data)):
         if bundle:
-            url = bundle.get("dashboard_url") or f"(Local swanlog recorded: mode={bundle.get('swanlab_mode')})"
+            url = bundle.get("dashboard_url") or f"(Local swanlog archive ready for `swanlab sync`: mode={bundle.get('swanlab_mode')})"
             n_steps = len(bundle.get("train_history", []))
             peak_vram = max(
                 (float(x.get("perf/peak_vram_mb", 0.0)) for x in bundle.get("train_history", [])),
                 default=0.0,
             )
             lines.append(
-                f"- **{name}** (`{bundle.get('run_name')}`): {n_steps} optimizer steps | "
+                f"- **{name}** (`{bundle.get('run_name')}`): `{n_steps}` steps | "
                 f"Peak PyTorch VRAM = `{peak_vram:.0f} MB` | SwanLab: {url}"
             )
 
-    lines.extend(["", "## 3. Evaluation Progression Curves (`eval/overall_pass_at_1`)", ""])
-    for name, bundle in (("DPO", dpo_data), ("PPO", ppo_data), ("GRPO", grpo_data)):
-        ev_hist = bundle.get("eval_history", [])
-        if ev_hist:
-            pts = " -> ".join(
-                f"Step {int(r['step'])}: `{r.get('eval/overall_pass_at_1', 0.0):.2%}`" for r in ev_hist
-            )
-            lines.append(f"- **{name}**: {pts}")
+    # Section 4: Side-by-Side Qualitative Before-vs-After Reasoning Showcase
+    base_samples = {s["problem_id"]: s for s in base_data.get("samples", [])}
+    dpo_samples = {s["problem_id"]: s for s in dpo_data.get("final_eval_samples", [])}
+    ppo_samples = {s["problem_id"]: s for s in ppo_data.get("final_eval_samples", [])}
+    grpo_samples = {s["problem_id"]: s for s in grpo_data.get("final_eval_samples", [])}
+
+    if base_samples:
+        lines.extend(["", "## 4. Qualitative Before-vs-After Reasoning Showcase (Same Unseen Test Problems)", ""])
+        shown_domains: set[str] = set()
+        for pid, b_s in base_samples.items():
+            dom = b_s["domain"]
+            if dom in shown_domains:
+                continue
+            shown_domains.add(dom)
+            q_short = b_s["prompt"].split("User:", 1)[-1].split("Assistant:", 1)[0].strip()
+            lines.append(f"### Domain: `{dom.upper()}` (`{pid}`, Ground Truth = `{b_s.get('gold_answer_str', b_s['target'])}`)")
+            lines.append(f"- **Question**: {q_short}")
+            for stage_title, s_map in (
+                ("Before Training (Pure Base)", base_samples),
+                ("After DPO", dpo_samples),
+                ("After PPO", ppo_samples),
+                ("After GRPO", grpo_samples),
+            ):
+                if pid in s_map:
+                    item = s_map[pid]
+                    badge = "PASS" if item.get("strict_correct") else ("LENIENT-ONLY" if item.get("lenient_correct") else "FAIL")
+                    snippet = str(item.get("completion", "")).replace("\n", " ")[:320]
+                    lines.append(f"- **{stage_title}** [`{badge}`]: `{snippet}`")
+            lines.append("")
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Compiled industrial benchmark report at {report_path}", flush=True)
+    print(f"Compiled Before-vs-After benchmark report at {report_path}", flush=True)
     return report_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run industrial RL benchmark campaign stages.")
+    parser = argparse.ArgumentParser(description="Run industrial Pure-Base RL benchmark campaign.")
     parser.add_argument("--config", type=str, default="configs/industrial_a100.yaml")
     parser.add_argument(
         "--stage",
@@ -165,12 +204,12 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--synthetic-tiny", action="store_true")
     parser.add_argument("--swanlab", action="store_true")
-    parser.add_argument("--run-tag", type=str, default="a100-3b")
+    parser.add_argument("--run-tag", type=str, default="base3b")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     out_dir = Path(args.output_dir or cfg["output"]["output_dir"])
-    project = str(cfg.get("industrial", {}).get("swanlab_project", "RL-Industrial-A100-3B"))
+    project = str(cfg.get("industrial", {}).get("swanlab_project", "RL-Industrial-Base-3B"))
 
     if args.stage in {"base_eval", "all"}:
         run_base_eval(cfg, out_dir=out_dir, synthetic_tiny=args.synthetic_tiny)

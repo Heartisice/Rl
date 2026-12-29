@@ -65,11 +65,17 @@ def evaluate_reasoning_suite(
         valid_toks = int((comp_ids != tokenizer.pad_token_id).sum().item())
         total_gen_tokens += max(valid_toks, comp_ids.shape[0])
         texts = tokenizer.batch_decode(comp_ids, skip_special_tokens=True)
-        # Trim any text trailing after the first `</answer>` tag for clean evaluation
-        trimmed = [
-            (t.split("</answer>", 1)[0] + "</answer>") if "</answer>" in t else t for t in texts
-        ]
+        # Trim any text trailing after `</answer>` or hallucinated `\nUser:` next-turn continuation
+        trimmed = []
+        for t in texts:
+            cut = t.split("\nUser:", 1)[0]
+            if "</answer>" in cut:
+                cut = cut.split("</answer>", 1)[0] + "</answer>"
+            trimmed.append(cut)
         all_completions.extend(trimmed)
+        done_n = min(start + eval_batch_size, len(test_problems))
+        if done_n == len(test_problems) or ((start // eval_batch_size) + 1) % 2 == 0:
+            print(f"    [Eval] {done_n}/{len(test_problems)} held-out test problems scored...", flush=True)
 
     tokenizer.padding_side = prev_side
     if torch.cuda.is_available():
@@ -82,11 +88,13 @@ def evaluate_reasoning_suite(
         domain_correct[prob.domain].append(float(acc_val))
 
     overall_acc = float(outcome.accuracies.mean().item())
+    lenient_acc = float(outcome.lenient_accuracies.mean().item())
     format_rate = float(outcome.format_valid.mean().item())
     mean_reward = float(outcome.rewards.mean().item())
 
     scalar_metrics: dict[str, float] = {
         "eval/overall_pass_at_1": round(overall_acc, 4),
+        "eval/lenient_pass_at_1": round(lenient_acc, 4),
         "eval/format_compliance": round(format_rate, 4),
         "eval/reward_mean": round(mean_reward, 4),
         "eval/mean_response_tokens": round(total_gen_tokens / len(test_problems), 2),
@@ -95,19 +103,25 @@ def evaluate_reasoning_suite(
     for dom, vals in sorted(domain_correct.items()):
         scalar_metrics[f"eval/{dom}_pass_at_1"] = round(sum(vals) / len(vals), 4)
 
+    # Pick up to 2 representative unseen test problems from each domain for side-by-side Before/After comparison
     samples: list[dict[str, Any]] = []
-    for idx in range(min(6, len(test_problems))):
-        p = test_problems[idx]
-        samples.append(
-            {
-                "problem_id": p.problem_id,
-                "domain": p.domain,
-                "target": p.target_value,
-                "correct": bool(outcome.accuracies[idx].item() > 0.5),
-                "prompt": p.prompt,
-                "completion": all_completions[idx],
-            }
-        )
+    per_domain_count: dict[str, int] = defaultdict(int)
+    for idx, p in enumerate(test_problems):
+        if per_domain_count[p.domain] < 2:
+            per_domain_count[p.domain] += 1
+            samples.append(
+                {
+                    "problem_id": p.problem_id,
+                    "domain": p.domain,
+                    "target": p.target_value,
+                    "gold_answer_str": p.gold_answer_str,
+                    "strict_correct": bool(outcome.accuracies[idx].item() > 0.5),
+                    "lenient_correct": bool(outcome.lenient_accuracies[idx].item() > 0.5),
+                    "format_valid": bool(outcome.format_valid[idx].item() > 0.5),
+                    "prompt": p.prompt,
+                    "completion": all_completions[idx],
+                }
+            )
 
     if was_training:
         model.train()

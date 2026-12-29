@@ -296,17 +296,25 @@ def run_dpo(
         flush=True,
     )
 
+    latest_samples: list[dict[str, Any]] = []
     if industrial and eval_every > 0 and test_problems:
         val_m0 = evaluate_val_preferences(
             policy_model, ref_model, use_lora, tokenizer, val_pairs, micro_bs * 2, max_seq_len, beta, chunk_size, device
         )
-        gen_e0 = evaluate_reasoning_suite(
-            policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
-        )
+        cached_base = out_dir / "base_eval.json"
+        if cached_base.is_file():
+            import json as _json
+            gen_e0 = _json.loads(cached_base.read_text(encoding="utf-8"))
+        else:
+            gen_e0 = evaluate_reasoning_suite(
+                policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
+            )
+        latest_samples = gen_e0.get("samples", [])
         step0_metrics = {**val_m0, **gen_e0["metrics"]}
         tracker.log_metrics(step0_metrics, step=0, is_eval=True)
         print(
-            f"[DPO Eval @ Step 000] test_pass@1={gen_e0['metrics']['eval/overall_pass_at_1']:.2%} | "
+            f"[DPO Eval @ Step 000 (Untrained Base)] strict_pass@1={gen_e0['metrics']['eval/overall_pass_at_1']:.2%} "
+            f"(lenient={gen_e0['metrics'].get('eval/lenient_pass_at_1', 0.0):.2%}) | "
             f"val_pref_acc={val_m0['val_pref/pref_accuracy']:.2%}",
             flush=True,
         )
@@ -387,10 +395,11 @@ def run_dpo(
             )
             ev_payload = {**val_m, **gen_e["metrics"]}
             tracker.log_metrics(ev_payload, step=step, is_eval=True)
-            if gen_e["samples"]:
-                s0 = gen_e["samples"][0]
+            latest_samples = gen_e.get("samples", [])
+            if latest_samples:
+                s0 = latest_samples[0]
                 tracker.log_text_sample(
-                    "dpo/eval_sample", s0["prompt"], s0["completion"], 1.0 if s0["correct"] else 0.0, step
+                    "dpo/eval_sample", s0["prompt"], s0["completion"], 1.0 if s0.get("strict_correct") else 0.0, step
                 )
             print(
                 f"  >>> [DPO Eval @ Step {step:03d}] overall_pass@1={gen_e['metrics']['eval/overall_pass_at_1']:.2%} "
@@ -407,7 +416,7 @@ def run_dpo(
         policy_model.save_pretrained(ckpt_dir)
         print(f"Saved DPO LoRA checkpoint to {ckpt_dir}", flush=True)
 
-    out_file = tracker.save_and_close("dpo_metrics.json")
+    out_file = tracker.save_and_close("dpo_metrics.json", extra={"final_eval_samples": latest_samples})
     print(f"Saved DPO metrics to {out_file}", flush=True)
     return out_file
 

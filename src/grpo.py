@@ -168,13 +168,21 @@ def run_grpo(
         flush=True,
     )
 
+    latest_samples: list[dict[str, Any]] = []
     if industrial and eval_every > 0 and test_problems:
-        e0 = evaluate_reasoning_suite(
-            policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
-        )
+        cached_base = out_dir / "base_eval.json"
+        if cached_base.is_file():
+            import json as _json
+            e0 = _json.loads(cached_base.read_text(encoding="utf-8"))
+        else:
+            e0 = evaluate_reasoning_suite(
+                policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
+            )
+        latest_samples = e0.get("samples", [])
         tracker.log_metrics(e0["metrics"], step=0, is_eval=True)
         print(
-            f"[GRPO Eval @ Step 000] overall_pass@1={e0['metrics']['eval/overall_pass_at_1']:.2%}",
+            f"[GRPO Eval @ Step 000 (Untrained Base)] strict_pass@1={e0['metrics']['eval/overall_pass_at_1']:.2%} "
+            f"(lenient={e0['metrics'].get('eval/lenient_pass_at_1', 0.0):.2%})",
             flush=True,
         )
 
@@ -336,10 +344,11 @@ def run_grpo(
                 policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
             )
             tracker.log_metrics(ev["metrics"], step=step, is_eval=True)
-            if ev["samples"]:
-                s0 = ev["samples"][0]
+            latest_samples = ev.get("samples", [])
+            if latest_samples:
+                s0 = latest_samples[0]
                 tracker.log_text_sample(
-                    "grpo/eval_sample", s0["prompt"], s0["completion"], 1.0 if s0["correct"] else 0.0, step
+                    "grpo/eval_sample", s0["prompt"], s0["completion"], 1.0 if s0.get("strict_correct") else 0.0, step
                 )
             print(
                 f"  >>> [GRPO Eval @ Step {step:03d}] overall_pass@1={ev['metrics']['eval/overall_pass_at_1']:.2%} "
@@ -355,7 +364,7 @@ def run_grpo(
         policy_model.save_pretrained(ckpt_dir)
         print(f"Saved GRPO LoRA checkpoint to {ckpt_dir}", flush=True)
 
-    out_file = tracker.save_and_close("grpo_metrics.json")
+    out_file = tracker.save_and_close("grpo_metrics.json", extra={"final_eval_samples": latest_samples})
     print(f"Saved GRPO metrics to {out_file}", flush=True)
     return out_file
 

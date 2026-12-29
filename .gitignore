@@ -13,6 +13,7 @@ venv/
 hf_cache/
 checkpoints/
 outputs/
+results-live-*/
 data/
 wandb/
 swanlog/

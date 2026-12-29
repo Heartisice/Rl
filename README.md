@@ -2,7 +2,7 @@
 
 本仓库同时提供**双尺度（Dual-Scale）**的大模型后训练实现：
 1. **基础原理快速入门（`configs/default.yaml`）**：基于 `Qwen/Qwen2.5-0.5B-Instruct`（显存 `< 3.5 GB`，2 分钟跑完）或 `--synthetic-tiny`（本地 CPU 2 秒调试），直观理解 **DPO**、**PPO** 与 **GRPO** 核心公式。
-2. **工业级 A100 多领域训练与评测套件（`configs/industrial_a100.yaml`）**：基于 **`Qwen/Qwen2.5-3B-Instruct` + 7 模块全线性层 LoRA（`r=32, alpha=64`）+ 零额外显存 Ref 切换**，在 **2,400 道多领域推理训练集（真实 `GSM8K` + `Countdown` + 多步代数方程）** 上开展长程训练，并在 **240 道未见测试集** 上定期评估 `Pass@1` 曲线并上报 SwanLab。
+2. **工业级纯底座（Pure Base）多领域后训练与前后对比套件（`configs/industrial_a100.yaml`）**：遵循 **DeepSeek-R1-Zero** 范式，直接从**未经任何指令微调/RLHF 的纯预训练底座**（`A100 / L4` 上运行 `Qwen/Qwen2.5-3B` Base，`T4` 15GB 自适应回退运行 `Qwen/Qwen2.5-1.5B` Base）出发，结合 **7 模块全线性层 LoRA** 与**零额外显存 Ref 切换**，在 **2,400 道多领域推理训练集（`1,200 GSM8K` + `600 Countdown` + `600 多步代数`）** 上开展长程训练，并在 **240 道未见测试集** 上进行**训练前（Step 0 零样本基线）vs 训练后（DPO / PPO / GRPO）定量 `Pass@1` 与同题推理过程并排对比**（完整实测结果见 [`docs/A100_INDUSTRIAL_REPORT.md`](docs/A100_INDUSTRIAL_REPORT.md)：严格 `Pass@1` 从训练前 **`7.50%`** 提升至 DPO **`50.42%`**、PPO **`46.25%`**、GRPO/DAPO **`57.08%`**）。
 
 ---
 
@@ -22,21 +22,24 @@
 RL/
 ├── configs/
 │   ├── default.yaml              # 0.5B 快速入门配置（T4 / L4 / A100 通用）
-│   └── industrial_a100.yaml      # 3B 工业级 A100 多领域长训与评测配置
+│   └── industrial_a100.yaml      # 纯 Base 模型工业级多领域长训与前后对比评测配置
 ├── docs/
-│   └── A100_INDUSTRIAL_REPORT.md # A100 实测多领域 Pass@1 对比实验报告（训练后自动编译生成）
+│   └── A100_INDUSTRIAL_REPORT.md # 纯 Base 模型训练前后（Base vs DPO vs PPO vs GRPO）实测对比报告
 ├── notebooks/
 │   └── colab_tutorial.ipynb      # Google Colab 交互式教程
+├── scripts/
+│   └── sync_swanlab.ps1          # 将回传的离线 swanlog 实验曲线一键同步至 SwanLab 云端
 ├── src/
 │   ├── __init__.py
 │   ├── common.py                 # 模型加载、分块 Logprobs、带 </answer> 早停的分批采样
-│   ├── datasets_industrial.py    # GSM8K + Countdown + 多步代数数据集构建与无 eval() 安全校验器
-│   ├── evaluator.py              # 240 道多领域测试集批量贪心 Pass@1 评估器
+│   ├── datasets_industrial.py    # R1-Zero Base 提示模板、GSM8K/Countdown/代数数据集与严格+宽松校验器
+│   ├── evaluator.py              # 240 道未见测试集批量贪心 Pass@1 评估器（输出定量指标与同题定性样本）
 │   ├── tracker.py                # 余弦退火预热调度、7 模块 LoRA 封装与 SwanLab (Cloud/Local) 追踪器
 │   ├── dpo.py                    # DPO / RPO 训练器
 │   ├── ppo.py                    # Curriculum PPO 训练器
 │   ├── grpo.py                   # GRPO / DAPO 训练器
-│   └── run_campaign.py           # 分阶段编排运行与对比实验报告自动生成器
+│   └── run_campaign.py           # 分阶段编排运行与训练前后对比报告自动生成器
+├── colab_industrial_job.py       # Colab 可见终端托管长程训练入口（支持 A100 -> L4 -> T4 自适应）
 ├── .gitignore
 ├── GEMINI.md
 ├── README.md

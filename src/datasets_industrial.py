@@ -34,8 +34,10 @@ _ARITH_CHARS_RE = re.compile(r"^[\d\s+\-*/()]+$")
 _ARITH_TOK_RE = re.compile(r"\d+|[+\-*/()]")
 
 SYSTEM_REASONING_PREFIX = (
-    "You are a precise mathematical reasoning assistant. First reason step by step inside "
-    "<think>...</think>, then write ONLY your final answer inside <answer>...</answer>.\n\n"
+    "A conversation between User and Assistant. The user asks a mathematical problem, and the "
+    "Assistant solves it. The Assistant first thinks step by step about the reasoning process "
+    "inside <think>...</think> and then provides ONLY the final answer inside <answer>...</answer>, "
+    "for example: <think> Step 1: ... </think>\n<answer>42</answer>\n\n"
 )
 
 
@@ -63,8 +65,9 @@ class PreferencePair:
 @dataclass
 class VerificationOutcome:
     rewards: torch.Tensor          # [N] shaped training reward
-    accuracies: torch.Tensor       # [N] strict 0.0 / 1.0 exact correctness
+    accuracies: torch.Tensor       # [N] strict 0.0 / 1.0 exact correctness inside <answer>...</answer>
     format_valid: torch.Tensor     # [N] 1.0 if both <think> and <answer> tags are well-formed
+    lenient_accuracies: torch.Tensor  # [N] 1.0 if right answer appears even without <answer> tags
 
 
 class _SafeArithmeticEvaluator:
@@ -152,7 +155,7 @@ def eval_safe_expr(expr: str) -> tuple[bool, float, list[int]]:
 
 
 def _format_problem_prompt(question_body: str) -> str:
-    return f"{SYSTEM_REASONING_PREFIX}Problem: {question_body}\nAssistant: "
+    return f"{SYSTEM_REASONING_PREFIX}User: {question_body}\nAssistant: "
 
 
 def generate_countdown_suite(count: int, seed: int) -> list[ReasoningProblem]:
@@ -446,10 +449,29 @@ def build_dpo_preference_splits(
     return tr_pairs, val_pairs
 
 
-def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[float, bool, bool]:
-    """Score one completion: returns `(shaped_reward, is_exact_correct, is_format_valid)`."""
-    think_match = _THINK_SPAN_RE.search(completion)
-    ans_matches = _ANSWER_SPAN_RE.findall(completion)
+def _check_lenient_correctness(prob: ReasoningProblem, completion: str) -> bool:
+    """Fair fallback check for untrained Base models that write answers without `<answer>` tags."""
+    first_turn = completion.split("\nUser:", 1)[0]
+    if prob.domain == "countdown":
+        candidates = [ln.strip() for ln in first_turn.splitlines() if ln.strip()]
+        for cand in reversed(candidates[-4:]):
+            rhs = cand.split(":", 1)[-1].strip() if ":" in cand else cand
+            valid, val, used_ints = eval_safe_expr(rhs)
+            if valid and Counter(used_ints) == Counter(prob.countdown_numbers) and abs(val - prob.target_value) < 1e-5:
+                return True
+        return False
+
+    nums = _NUMERIC_RE.findall(first_turn.replace(",", ""))
+    if not nums:
+        return False
+    return abs(float(nums[-1]) - prob.target_value) < 1e-4
+
+
+def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[float, bool, bool, bool]:
+    """Score one completion: returns `(shaped_reward, strict_correct, format_valid, lenient_correct)`."""
+    first_turn = completion.split("\nUser:", 1)[0]
+    think_match = _THINK_SPAN_RE.search(first_turn)
+    ans_matches = _ANSWER_SPAN_RE.findall(first_turn)
 
     has_think = think_match is not None and len(think_match.group(1).strip()) >= 8
     has_ans = len(ans_matches) >= 1
@@ -459,14 +481,15 @@ def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[flo
     if has_think:
         reward += 0.08
     if not has_ans:
-        # Mild partial signal on tiny synthetic runs so random exploration still sees non-zero variance
-        digit_bonus = 0.005 * min(sum(ch.isdigit() for ch in completion), 4)
-        return reward + digit_bonus, False, False
+        lenient_hit = _check_lenient_correctness(prob, first_turn)
+        if lenient_hit:
+            return reward + 0.15, False, False, True
+        digit_bonus = 0.005 * min(sum(ch.isdigit() for ch in first_turn), 4)
+        return reward + digit_bonus, False, False, False
 
     ans_body = ans_matches[-1].strip()
     reward += 0.12
 
-    # Mild penalty if the model spams multiple `<answer>` tags instead of stopping cleanly
     if len(ans_matches) > 1:
         reward -= 0.05
 
@@ -477,20 +500,18 @@ def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[flo
             if Counter(used_ints) == Counter(prob.countdown_numbers):
                 reward += 0.20
                 if abs(val - prob.target_value) < 1e-5:
-                    return reward + 1.0, True, format_ok
-                # Smooth proximity bonus when valid numbers get close to target
+                    return reward + 1.0, True, format_ok, True
                 dist = abs(val - prob.target_value)
                 if dist <= 10.0:
                     reward += 0.10 * (1.0 - dist / 10.0)
-        return reward, False, format_ok
+        return reward, False, format_ok, False
 
-    # GSM8K & Algebra: verify numeric value inside `<answer>...</answer>`
     nums = _NUMERIC_RE.findall(ans_body.replace(",", ""))
     if nums:
         pred_val = float(nums[-1])
         if abs(pred_val - prob.target_value) < 1e-4:
-            return reward + 1.0, True, format_ok
-    return reward, False, format_ok
+            return reward + 1.0, True, format_ok, True
+    return reward, False, format_ok, False
 
 
 def score_reasoning_batch(
@@ -498,23 +519,26 @@ def score_reasoning_batch(
     completions: list[str],
     group_size: int = 1,
 ) -> VerificationOutcome:
-    """Batch verifier returning shaped rewards, strict 0/1 accuracies, and format compliance."""
+    """Batch verifier returning shaped rewards, strict `<answer>` accuracy, format rate, and lenient accuracy."""
     assert len(completions) == len(problems) * group_size, (
         f"Expected {len(problems) * group_size} completions, got {len(completions)}"
     )
     rewards: list[float] = []
     accs: list[float] = []
     formats: list[float] = []
+    lenients: list[float] = []
 
     for idx, comp in enumerate(completions):
         prob = problems[idx // group_size]
-        r, exact, fmt = verify_single_response(prob, comp)
+        r, exact, fmt, len_ok = verify_single_response(prob, comp)
         rewards.append(r)
         accs.append(1.0 if exact else 0.0)
         formats.append(1.0 if fmt else 0.0)
+        lenients.append(1.0 if len_ok else 0.0)
 
     return VerificationOutcome(
         rewards=torch.tensor(rewards, dtype=torch.float32),
         accuracies=torch.tensor(accs, dtype=torch.float32),
         format_valid=torch.tensor(formats, dtype=torch.float32),
+        lenient_accuracies=torch.tensor(lenients, dtype=torch.float32),
     )

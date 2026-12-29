@@ -15,25 +15,24 @@ from transformers import StoppingCriteria, StoppingCriteriaList
 
 
 class AnswerTagStoppingCriteria(StoppingCriteria):
-    """Stop batched generation early once every sequence has emitted `</answer>` or `eos_token_id`."""
+    """Stop batched generation early once every sequence has emitted `</answer>`, `\nUser:`, or `eos_token_id`."""
 
-    def __init__(self, prompt_len: int, close_tag_ids: list[int], eos_token_id: int | None) -> None:
+    def __init__(self, prompt_len: int, stop_seqs: list[list[int]], eos_token_id: int | None) -> None:
         super().__init__()
         self.prompt_len = prompt_len
-        self.close_tag_ids = close_tag_ids
+        self.stop_seqs = [s for s in stop_seqs if s]
         self.eos_token_id = eos_token_id
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
         gen_len = input_ids.shape[1] - self.prompt_len
-        tag_len = len(self.close_tag_ids)
-        if gen_len < max(tag_len, 1):
+        if gen_len < 2:
             return False
 
         for row in input_ids:
             gen_slice = row[self.prompt_len :].tolist()
             if self.eos_token_id is not None and self.eos_token_id in gen_slice:
                 continue
-            if tag_len > 0 and self._contains_subseq(gen_slice, self.close_tag_ids):
+            if any(self._contains_subseq(gen_slice, seq) for seq in self.stop_seqs):
                 continue
             return False
         return True
@@ -48,17 +47,22 @@ class AnswerTagStoppingCriteria(StoppingCriteria):
 
 
 def build_answer_stopping_criteria(tokenizer: Any, prompt_len: int) -> StoppingCriteriaList | None:
-    """Create a `StoppingCriteriaList` halting generation once `</answer>` is closed."""
-    if hasattr(tokenizer, "encode_single"):
-        tag_ids = tokenizer.encode_single("</answer>", 16)
-    elif hasattr(tokenizer, "encode"):
-        tag_ids = tokenizer.encode("</answer>", add_special_tokens=False)
-    else:
-        return None
-    if not tag_ids:
+    """Create a `StoppingCriteriaList` halting generation once `</answer>` or `\nUser:` is emitted."""
+    stop_strings = ("</answer>", "\nUser:")
+    stop_seqs: list[list[int]] = []
+    for s in stop_strings:
+        if hasattr(tokenizer, "encode_single"):
+            ids = tokenizer.encode_single(s, 16)
+        elif hasattr(tokenizer, "encode"):
+            ids = tokenizer.encode(s, add_special_tokens=False)
+        else:
+            ids = []
+        if ids:
+            stop_seqs.append(ids)
+    if not stop_seqs:
         return None
     return StoppingCriteriaList(
-        [AnswerTagStoppingCriteria(prompt_len, tag_ids, getattr(tokenizer, "eos_token_id", None))]
+        [AnswerTagStoppingCriteria(prompt_len, stop_seqs, getattr(tokenizer, "eos_token_id", None))]
     )
 
 
