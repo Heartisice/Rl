@@ -1,0 +1,69 @@
+# Card 1 (Control Baseline): Vanilla GRPO (DeepSeekMath Symmetric Clip + Length-Mean + Sparse Binary)
+experiment:
+  id: "exp1_vanilla_grpo"
+  title: "Card 1: Vanilla GRPO (Symmetric Clip [0.80, 1.20] + Length-Mean + Sparse Binary)"
+  stages: ["base_eval", "grpo"]
+
+industrial:
+  enabled: true
+  swanlab_project: "RL-MultiCard-GRPO-Study"
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-3B"
+  dtype: "bf16"
+  attn_implementation: "sdpa"
+  cache_dir: "hf_cache"
+
+lora:
+  enabled: true
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  gradient_checkpointing: false
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+dataset:
+  seed: 42
+  curriculum_order: true
+  gsm8k_train_count: 1200
+  countdown_train_count: 600
+  algebra_train_count: 600
+  gsm8k_test_count: 120
+  countdown_test_count: 60
+  algebra_test_count: 60
+  dpo_val_count: 200
+
+evaluation:
+  eval_batch_size: 32
+  max_prompt_len: 224
+  max_new_tokens: 256
+
+output:
+  output_dir: "outputs/multicard"
+  save_checkpoints: true
+
+grpo:
+  learning_rate: 1.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 140
+  batch_size: 6
+  group_size: 8
+  micro_batch_size: 8
+  gen_batch_size: 48
+  ppo_epochs: 2
+  max_prompt_len: 224
+  max_new_tokens: 256
+  temperature: 0.90
+  clip_eps: 0.20
+  clip_eps_high: 0.20
+  kl_beta: 0.02
+  norm_adv_by_std: true
+  filter_zero_std_groups: false
+  loss_norm_mode: "token_mean"
+  reward_mode: "sparse_binary"
+  stop_on_loop: false
+  logprob_chunk_size: 4
+  log_every: 2
+  sample_log_every: 15
+  eval_every: 35

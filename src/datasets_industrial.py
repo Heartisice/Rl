@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import importlib.util
+import math
 import random
 import re
 from typing import Any
@@ -467,29 +468,107 @@ def _check_lenient_correctness(prob: ReasoningProblem, completion: str) -> bool:
     return abs(float(nums[-1]) - prob.target_value) < 1e-4
 
 
-def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[float, bool, bool, bool]:
-    """Score one completion: returns `(shaped_reward, strict_correct, format_valid, lenient_correct)`."""
+def verify_single_response(
+    prob: ReasoningProblem,
+    completion: str,
+    reward_mode: str = "standard",
+) -> tuple[float, bool, bool, bool]:
+    """Score one completion: returns `(shaped_reward, strict_correct, format_valid, lenient_correct)`.
+
+    `strict_correct`, `format_valid`, and `lenient_correct` are invariant across `reward_mode`
+    so held-out test metrics are 100% comparable across sparse, standard, and dense-shaped runs.
+    """
     first_turn = completion.split("\nUser:", 1)[0]
     think_match = _THINK_SPAN_RE.search(first_turn)
     ans_matches = _ANSWER_SPAN_RE.findall(first_turn)
 
-    has_think = think_match is not None and len(think_match.group(1).strip()) >= 8
+    think_body = think_match.group(1).strip() if think_match is not None else ""
+    has_think = len(think_body) >= 8
     has_ans = len(ans_matches) >= 1
     format_ok = has_think and has_ans
 
+    # 1. Compute strict_correct & lenient_correct identically regardless of training reward_mode
+    strict_correct = False
+    lenient_correct = False
+    ans_body = ans_matches[-1].strip() if has_ans else ""
+
+    if prob.domain == "countdown":
+        if has_ans:
+            valid, val, used_ints = eval_safe_expr(ans_body)
+            if valid and Counter(used_ints) == Counter(prob.countdown_numbers) and abs(val - prob.target_value) < 1e-5:
+                strict_correct = True
+                lenient_correct = True
+        if not strict_correct:
+            lenient_correct = _check_lenient_correctness(prob, first_turn)
+    else:
+        if has_ans:
+            nums = _NUMERIC_RE.findall(ans_body.replace(",", ""))
+            if nums and abs(float(nums[-1]) - prob.target_value) < 1e-4:
+                strict_correct = True
+                lenient_correct = True
+        if not strict_correct:
+            lenient_correct = _check_lenient_correctness(prob, first_turn)
+
+    # 2. Compute training reward according to `reward_mode`
+    if reward_mode == "sparse_binary":
+        return (1.0 if strict_correct else 0.0), strict_correct, format_ok, lenient_correct
+
+    if reward_mode == "dense_shaped":
+        reward = 0.0
+        # Reward genuine multi-step scratchpad inside <think>...</think> preceding <answer>
+        if len(think_body) >= 24 and has_ans and first_turn.find("</think>") < first_turn.rfind("<answer>"):
+            reward += 0.22
+            if "=" in think_body or "\n" in think_body:
+                reward += 0.06
+        elif has_think:
+            reward += 0.08
+
+        if not has_ans:
+            if lenient_correct:
+                return reward + 0.18, False, False, True
+            return reward, False, False, False
+
+        reward += 0.10
+        if len(ans_matches) > 1:
+            reward -= 0.06
+
+        if prob.domain == "countdown":
+            if strict_correct:
+                return reward + 1.0, True, format_ok, True
+            has_eq_sign = "=" in ans_body
+            cand_expr = ans_body.split("=", 1)[0].strip() if has_eq_sign else ans_body
+            eq_penalty = 0.65 if has_eq_sign else 1.0
+            valid_c, val_c, used_c = eval_safe_expr(cand_expr)
+            if valid_c and used_c:
+                allowed = Counter(prob.countdown_numbers)
+                used_cnt = Counter(used_c)
+                if used_cnt == allowed:
+                    prox = 0.38 * math.exp(-abs(val_c - prob.target_value) / 18.0)
+                    exact_lhs = 0.45 if abs(val_c - prob.target_value) < 1e-5 else 0.0
+                    reward += eq_penalty * (0.24 + prox + exact_lhs)
+                elif all(used_cnt[k] <= allowed[k] for k in used_cnt):
+                    overlap = sum(used_cnt.values()) / max(len(prob.countdown_numbers), 1)
+                    prox = 0.16 * math.exp(-abs(val_c - prob.target_value) / 25.0)
+                    reward += eq_penalty * (0.10 * overlap + prox)
+            return reward, False, format_ok, lenient_correct
+
+        if strict_correct:
+            return reward + 1.0, True, format_ok, True
+        if lenient_correct:
+            return reward + 0.20, False, format_ok, True
+        return reward, False, format_ok, False
+
+    # Default `reward_mode == "standard"` (exact match with baseline run)
     reward = 0.0
     if has_think:
         reward += 0.08
     if not has_ans:
-        lenient_hit = _check_lenient_correctness(prob, first_turn)
-        if lenient_hit:
+        if lenient_correct:
             return reward + 0.15, False, False, True
         digit_bonus = 0.005 * min(sum(ch.isdigit() for ch in first_turn), 4)
         return reward + digit_bonus, False, False, False
 
-    ans_body = ans_matches[-1].strip()
     reward += 0.12
-
     if len(ans_matches) > 1:
         reward -= 0.05
 
@@ -499,30 +578,29 @@ def verify_single_response(prob: ReasoningProblem, completion: str) -> tuple[flo
             reward += 0.10
             if Counter(used_ints) == Counter(prob.countdown_numbers):
                 reward += 0.20
-                if abs(val - prob.target_value) < 1e-5:
+                if strict_correct:
                     return reward + 1.0, True, format_ok, True
                 dist = abs(val - prob.target_value)
                 if dist <= 10.0:
                     reward += 0.10 * (1.0 - dist / 10.0)
-        return reward, False, format_ok, False
+        return reward, False, format_ok, lenient_correct
 
-    nums = _NUMERIC_RE.findall(ans_body.replace(",", ""))
-    if nums:
-        pred_val = float(nums[-1])
-        if abs(pred_val - prob.target_value) < 1e-4:
-            return reward + 1.0, True, format_ok, True
-    return reward, False, format_ok, False
+    if strict_correct:
+        return reward + 1.0, True, format_ok, True
+    return reward, False, format_ok, lenient_correct
 
 
 def score_reasoning_batch(
     problems: list[ReasoningProblem],
     completions: list[str],
     group_size: int = 1,
+    reward_mode: str = "standard",
 ) -> VerificationOutcome:
     """Batch verifier returning shaped rewards, strict `<answer>` accuracy, format rate, and lenient accuracy."""
     assert len(completions) == len(problems) * group_size, (
         f"Expected {len(problems) * group_size} completions, got {len(completions)}"
     )
+    assert reward_mode in {"standard", "sparse_binary", "dense_shaped"}, f"Unknown reward_mode: {reward_mode}"
     rewards: list[float] = []
     accs: list[float] = []
     formats: list[float] = []
@@ -530,7 +608,7 @@ def score_reasoning_batch(
 
     for idx, comp in enumerate(completions):
         prob = problems[idx // group_size]
-        r, exact, fmt, len_ok = verify_single_response(prob, comp)
+        r, exact, fmt, len_ok = verify_single_response(prob, comp, reward_mode=reward_mode)
         rewards.append(r)
         accs.append(1.0 if exact else 0.0)
         formats.append(1.0 if fmt else 0.0)

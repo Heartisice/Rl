@@ -112,6 +112,11 @@ def run_grpo(
     kl_beta = float(grpo_cfg["kl_beta"])
     filter_zero_std = bool(grpo_cfg.get("filter_zero_std_groups", industrial))
     norm_by_std = bool(grpo_cfg.get("norm_adv_by_std", True))
+    reward_mode = str(grpo_cfg.get("reward_mode", "standard"))
+    loss_norm_mode = str(grpo_cfg.get("loss_norm_mode", "token_mean"))
+    stop_on_loop = bool(grpo_cfg.get("stop_on_loop", False))
+    init_lora_path = grpo_cfg.get("init_lora_path")
+    assert loss_norm_mode in {"token_mean", "dr_grpo_fixed"}, f"Unknown loss_norm_mode: {loss_norm_mode}"
     chunk_size = int(grpo_cfg.get("logprob_chunk_size", 4))
     eval_every = int(grpo_cfg.get("eval_every", 0))
 
@@ -119,7 +124,9 @@ def run_grpo(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     base_model, tokenizer, device = load_model_and_tokenizer(model_cfg, synthetic_tiny=synthetic_tiny)
-    policy_model, use_lora = maybe_apply_lora(base_model, cfg.get("lora"))
+    policy_model, use_lora = maybe_apply_lora(
+        base_model, cfg.get("lora"), init_adapter_path=init_lora_path
+    )
 
     if use_lora:
         ref_model = None
@@ -163,31 +170,64 @@ def run_grpo(
     eval_max_prompt = int(eval_cfg.get("max_prompt_len", 256))
 
     print(
-        f"=== Running GRPO/DAPO ({num_steps} steps, B={batch_size}, G={group_size}, "
-        f"clip=[{1.0 - clip_eps_low:.2f}, {1.0 + clip_eps_high:.2f}], lora={use_lora}, device={device}) ===",
+        f"=== Running GRPO ({num_steps} steps, B={batch_size}, G={group_size}, "
+        f"clip=[{1.0 - clip_eps_low:.2f}, {1.0 + clip_eps_high:.2f}], norm={loss_norm_mode}, "
+        f"reward={reward_mode}, loop_stop={stop_on_loop}, warmstart={bool(init_lora_path)}, device={device}) ===",
         flush=True,
     )
 
+    resume_ckpt = out_dir / "grpo_resume.pt"
+    start_step = 1
+    prob_cursor = 0
     latest_samples: list[dict[str, Any]] = []
-    if industrial and eval_every > 0 and test_problems:
+
+    if resume_ckpt.is_file():
+        ckpt = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
+        saved_trainable = ckpt["trainable_state"]
+        for name, param in policy_model.named_parameters():
+            if param.requires_grad and name in saved_trainable:
+                param.data.copy_(saved_trainable[name].to(device=param.device, dtype=param.dtype))
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+        scheduler.load_state_dict(ckpt["scheduler_state"])
+        tracker.history = list(ckpt.get("train_history", []))
+        tracker.eval_history = list(ckpt.get("eval_history", []))
+        latest_samples = list(ckpt.get("latest_samples", []))
+        start_step = int(ckpt["step"]) + 1
+        prob_cursor = int(ckpt["prob_cursor"])
+        print(
+            f"[GRPO Resume] Restored checkpoint from Step {ckpt['step']}/{num_steps} -> continuing from Step {start_step}",
+            flush=True,
+        )
+    elif industrial and eval_every > 0 and test_problems:
         cached_base = out_dir / "base_eval.json"
-        if cached_base.is_file():
+        if init_lora_path is not None:
+            import json as _json
+            e0 = evaluate_reasoning_suite(
+                policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
+            )
+            (out_dir / "coldstart_eval.json").write_text(
+                _json.dumps(e0, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            step0_tag = "Stage-1 Cold-Start Init"
+        elif cached_base.is_file():
             import json as _json
             e0 = _json.loads(cached_base.read_text(encoding="utf-8"))
+            step0_tag = "Untrained Base"
         else:
             e0 = evaluate_reasoning_suite(
                 policy_model, tokenizer, test_problems, eval_bs, eval_max_prompt, eval_max_new
             )
+            step0_tag = "Untrained Base"
         latest_samples = e0.get("samples", [])
         tracker.log_metrics(e0["metrics"], step=0, is_eval=True)
         print(
-            f"[GRPO Eval @ Step 000 (Untrained Base)] strict_pass@1={e0['metrics']['eval/overall_pass_at_1']:.2%} "
-            f"(lenient={e0['metrics'].get('eval/lenient_pass_at_1', 0.0):.2%})",
+            f"[GRPO Eval @ Step 000 ({step0_tag})] strict_pass@1={e0['metrics']['eval/overall_pass_at_1']:.2%} "
+            f"(lenient={e0['metrics'].get('eval/lenient_pass_at_1', 0.0):.2%}, "
+            f"format={e0['metrics'].get('eval/format_compliance', 0.0):.2%})",
             flush=True,
         )
 
-    prob_cursor = 0
-    for step in range(1, num_steps + 1):
+    for step in range(start_step, num_steps + 1):
         t_step = time.perf_counter()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
@@ -210,10 +250,13 @@ def run_grpo(
             group_size=group_size,
             gen_batch_size=int(grpo_cfg.get("gen_batch_size", 32)),
             stop_on_answer_tag=True,
+            stop_on_loop=stop_on_loop,
         )
 
         if industrial:
-            ver = score_reasoning_batch(cur_probs, rollout.completions, group_size=group_size)
+            ver = score_reasoning_batch(
+                cur_probs, rollout.completions, group_size=group_size, reward_mode=reward_mode
+            )
             rewards = ver.rewards.to(device)
             acc_mean = float(ver.accuracies.mean().item())
             fmt_mean = float(ver.format_valid.mean().item())
@@ -254,7 +297,15 @@ def run_grpo(
 
         policy_model.train()
         active_rows = train_ids.shape[0]
-        global_token_denom = train_cmask.sum().clamp_min(1.0)
+        actual_active_tokens = train_cmask.sum().clamp_min(1.0)
+        if loss_norm_mode == "dr_grpo_fixed":
+            global_token_denom = torch.tensor(
+                float(max(active_rows, 1) * int(grpo_cfg["max_new_tokens"])),
+                device=device,
+                dtype=torch.float32,
+            )
+        else:
+            global_token_denom = actual_active_tokens
         loss_val = 0.0
         kl_val = 0.0
         clip_frac_val = 0.0
@@ -294,12 +345,13 @@ def run_grpo(
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0).item())
             optimizer.step()
             loss_val = ep_loss
-            kl_val = ep_kl_sum / float(global_token_denom.item())
-            clip_frac_val = ep_clip_sum / float(global_token_denom.item())
+            kl_val = ep_kl_sum / float(actual_active_tokens.item())
+            clip_frac_val = ep_clip_sum / float(actual_active_tokens.item())
 
         scheduler.step()
         dt = time.perf_counter() - t_step
         peak_mb, global_mb = current_gpu_mem_mb()
+        total_rollout_seqs = max(batch_size * group_size, 1)
 
         rec = {
             "grpo/reward_mean": round(float(rewards.mean().item()), 4),
@@ -310,10 +362,14 @@ def run_grpo(
             "grpo/clip_frac": round(clip_frac_val, 4),
             "grpo/reward_std_in_group": round(mean_std, 4),
             "grpo/zero_adv_group_frac": round(zero_frac, 4),
-            "grpo/response_len": round(rollout.num_generated_tokens / (batch_size * group_size), 2),
+            "grpo/response_len": round(rollout.num_generated_tokens / total_rollout_seqs, 2),
+            "grpo/loop_trunc_frac": round(rollout.loop_truncated_count / total_rollout_seqs, 4),
             "grpo/grad_norm": round(grad_norm, 4),
             "grpo/lr": scheduler.get_last_lr()[0],
             "perf/tok_per_s": round(rollout.num_generated_tokens / max(dt, 1e-6), 1),
+            "perf/rollout_tok_per_s": round(rollout.num_generated_tokens / max(rollout.rollout_latency_s, 1e-6), 1),
+            "perf/rollout_latency_s": rollout.rollout_latency_s,
+            "perf/step_latency_s": round(dt, 3),
             "perf/peak_vram_mb": peak_mb,
             "perf/global_gpu_mb": global_mb,
         }
@@ -357,6 +413,25 @@ def run_grpo(
                 f"alg={ev['metrics'].get('eval/algebra_pass_at_1', 0.0):.2%})",
                 flush=True,
             )
+            if step < num_steps:
+                torch.save(
+                    {
+                        "step": step,
+                        "prob_cursor": prob_cursor,
+                        "trainable_state": {
+                            n: p.detach().cpu() for n, p in policy_model.named_parameters() if p.requires_grad
+                        },
+                        "optimizer_state": optimizer.state_dict(),
+                        "scheduler_state": scheduler.state_dict(),
+                        "train_history": tracker.history,
+                        "eval_history": tracker.eval_history,
+                        "latest_samples": latest_samples,
+                    },
+                    resume_ckpt,
+                )
+
+    if resume_ckpt.is_file():
+        resume_ckpt.unlink()
 
     if use_lora and bool(cfg.get("output", {}).get("save_checkpoints", False)):
         ckpt_dir = out_dir / "checkpoints" / "grpo_final"

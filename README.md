@@ -22,9 +22,14 @@
 RL/
 ├── configs/
 │   ├── default.yaml              # 0.5B 快速入门配置（T4 / L4 / A100 通用）
-│   └── industrial_a100.yaml      # 纯 Base 模型工业级多领域长训与前后对比评测配置
+│   ├── industrial_a100.yaml      # 纯 Base 模型三大算法 (DPO / PPO / GRPO) 长训与前后对比配置
+│   ├── exp1_vanilla_grpo.yaml    # 消融实验 1：原始 Vanilla GRPO（对称裁剪 + 稀疏二值奖励对照）
+│   ├── exp2_drgrpo_fast.yaml     # 消融实验 2：Dr.GRPO 无长度偏置损失 + 5-gram 复读早停采样加速
+│   ├── exp3_dapo_dense.yaml      # 消融实验 3：DAPO 非对称裁剪 + 稠密过程/思维链格式奖励塑形
+│   └── exp4_r1_twostage.yaml     # 消融实验 4：DeepSeek-R1 二阶段冷启动接力（80步 CoT DPO -> 120步在线 GRPO）
 ├── docs/
-│   └── A100_INDUSTRIAL_REPORT.md # 纯 Base 模型训练前后（Base vs DPO vs PPO vs GRPO）实测对比报告
+│   ├── A100_INDUSTRIAL_REPORT.md     # 第一轮实测报告：纯 Base 模型训练前 vs DPO vs PPO vs GRPO
+│   └── MULTICARD_RESEARCH_REPORT.md  # 第二轮实测报告：4 组 GRPO 消融、复读早停 1.35x 加速与 <think> 涌现对比
 ├── notebooks/
 │   └── colab_tutorial.ipynb      # Google Colab 交互式教程
 ├── scripts/

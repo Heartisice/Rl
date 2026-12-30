@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import time
 from typing import Any
 
 import torch
@@ -17,7 +18,7 @@ from transformers import (
     Qwen2ForCausalLM,
 )
 
-from src.tracker import build_answer_stopping_criteria
+from src.tracker import build_answer_stopping_criteria, detect_ngram_loop_cutoff
 
 _ANS_RE = re.compile(r"<answer>\s*([-+]?\d+)\s*</answer>")
 
@@ -39,10 +40,12 @@ class MathPromptTask:
 class RolloutSamples:
     input_ids: torch.Tensor        # [N, P + C]
     attention_mask: torch.Tensor   # [N, P + C]
-    completion_mask: torch.Tensor  # [N, C] (1.0 on valid generated tokens up to </answer>/EOS)
+    completion_mask: torch.Tensor  # [N, C] (1.0 on valid generated tokens up to </answer>/EOS/loop)
     prompt_len: int
     completions: list[str]
     num_generated_tokens: int
+    rollout_latency_s: float = 0.0
+    loop_truncated_count: int = 0
 
 
 class TinyByteTokenizer:
@@ -204,9 +207,11 @@ def sample_rollouts(
     group_size: int = 1,
     gen_batch_size: int = 32,
     stop_on_answer_tag: bool = True,
+    stop_on_loop: bool = False,
 ) -> RolloutSamples:
-    """Generate `group_size` completions per prompt in GPU-friendly sub-batches with `</answer>` early stop."""
+    """Generate `group_size` completions per prompt in GPU-friendly sub-batches with `</answer>` & n-gram loop early stop."""
     assert prompts and group_size >= 1
+    t_roll0 = time.perf_counter()
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
@@ -241,8 +246,8 @@ def sample_rollouts(
     for start in range(0, total_n, max(gen_batch_size, 1)):
         end = min(start + max(gen_batch_size, 1), total_n)
         stop_crit = (
-            build_answer_stopping_criteria(tokenizer, prompt_len=prompt_len)
-            if stop_on_answer_tag
+            build_answer_stopping_criteria(tokenizer, prompt_len=prompt_len, stop_on_loop=stop_on_loop)
+            if (stop_on_answer_tag or stop_on_loop)
             else None
         )
         out_seq = model.generate(
@@ -266,6 +271,7 @@ def sample_rollouts(
     comp_mask = torch.zeros((total_n, max_comp_len), dtype=torch.float32, device=device)
 
     row_cursor = 0
+    loop_trunc_cnt = 0
     for part in sub_seqs:
         rows_k, len_k = part.shape
         comp_ids[row_cursor : row_cursor + rows_k, :len_k] = part
@@ -278,6 +284,11 @@ def sample_rollouts(
                 tag_end = _find_subseq_end(row_list[:valid_len], close_tag_ids)
                 if tag_end is not None:
                     valid_len = min(valid_len, tag_end)
+            if stop_on_loop:
+                loop_cut = detect_ngram_loop_cutoff(row_list[:valid_len])
+                if loop_cut is not None and loop_cut < valid_len:
+                    valid_len = loop_cut
+                    loop_trunc_cnt += 1
             # Strip trailing pad tokens if eos_id == pad_id
             while valid_len > 1 and row_list[valid_len - 1] == pad_id:
                 valid_len -= 1
@@ -286,6 +297,10 @@ def sample_rollouts(
             if valid_len < len_k:
                 comp_ids[row_cursor + local_i, valid_len:len_k] = pad_id
         row_cursor += rows_k
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    rollout_dt = time.perf_counter() - t_roll0
 
     full_ids = torch.cat([prompt_ids, comp_ids], dim=1)
     full_mask = torch.cat([prompt_mask, comp_mask.to(prompt_mask.dtype)], dim=1)
@@ -304,6 +319,8 @@ def sample_rollouts(
         prompt_len=prompt_len,
         completions=completions,
         num_generated_tokens=num_gen_tokens,
+        rollout_latency_s=round(rollout_dt, 3),
+        loop_truncated_count=loop_trunc_cnt,
     )
 
 

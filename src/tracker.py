@@ -14,14 +14,42 @@ import torch.nn as nn
 from transformers import StoppingCriteria, StoppingCriteriaList
 
 
-class AnswerTagStoppingCriteria(StoppingCriteria):
-    """Stop batched generation early once every sequence has emitted `</answer>`, `\nUser:`, or `eos_token_id`."""
+def detect_ngram_loop_cutoff(
+    token_ids: list[int],
+    ngram_size: int = 5,
+    max_repeats: int = 3,
+    tail_window: int = 40,
+) -> int | None:
+    """Return earliest cutoff token index if `token_ids` enters a repetitive n-gram degeneration loop."""
+    n = len(token_ids)
+    if n < ngram_size * max_repeats:
+        return None
+    start_scan = max(0, n - tail_window)
+    counts: dict[tuple[int, ...], int] = {}
+    for pos in range(start_scan, n - ngram_size + 1):
+        gram = tuple(token_ids[pos : pos + ngram_size])
+        c = counts.get(gram, 0) + 1
+        counts[gram] = c
+        if c >= max_repeats:
+            return pos + ngram_size
+    return None
 
-    def __init__(self, prompt_len: int, stop_seqs: list[list[int]], eos_token_id: int | None) -> None:
+
+class AnswerTagStoppingCriteria(StoppingCriteria):
+    """Stop batched generation early once every sequence has emitted `</answer>`, `\nUser:`, `eos`, or an n-gram loop."""
+
+    def __init__(
+        self,
+        prompt_len: int,
+        stop_seqs: list[list[int]],
+        eos_token_id: int | None,
+        stop_on_loop: bool = False,
+    ) -> None:
         super().__init__()
         self.prompt_len = prompt_len
         self.stop_seqs = [s for s in stop_seqs if s]
         self.eos_token_id = eos_token_id
+        self.stop_on_loop = stop_on_loop
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
         gen_len = input_ids.shape[1] - self.prompt_len
@@ -33,6 +61,8 @@ class AnswerTagStoppingCriteria(StoppingCriteria):
             if self.eos_token_id is not None and self.eos_token_id in gen_slice:
                 continue
             if any(self._contains_subseq(gen_slice, seq) for seq in self.stop_seqs):
+                continue
+            if self.stop_on_loop and detect_ngram_loop_cutoff(gen_slice) is not None:
                 continue
             return False
         return True
@@ -46,8 +76,12 @@ class AnswerTagStoppingCriteria(StoppingCriteria):
         return False
 
 
-def build_answer_stopping_criteria(tokenizer: Any, prompt_len: int) -> StoppingCriteriaList | None:
-    """Create a `StoppingCriteriaList` halting generation once `</answer>` or `\nUser:` is emitted."""
+def build_answer_stopping_criteria(
+    tokenizer: Any,
+    prompt_len: int,
+    stop_on_loop: bool = False,
+) -> StoppingCriteriaList | None:
+    """Create a `StoppingCriteriaList` halting generation once `</answer>`, `\nUser:`, or an n-gram loop is emitted."""
     stop_strings = ("</answer>", "\nUser:")
     stop_seqs: list[list[int]] = []
     for s in stop_strings:
@@ -59,10 +93,17 @@ def build_answer_stopping_criteria(tokenizer: Any, prompt_len: int) -> StoppingC
             ids = []
         if ids:
             stop_seqs.append(ids)
-    if not stop_seqs:
+    if not stop_seqs and not stop_on_loop:
         return None
     return StoppingCriteriaList(
-        [AnswerTagStoppingCriteria(prompt_len, stop_seqs, getattr(tokenizer, "eos_token_id", None))]
+        [
+            AnswerTagStoppingCriteria(
+                prompt_len,
+                stop_seqs,
+                getattr(tokenizer, "eos_token_id", None),
+                stop_on_loop=stop_on_loop,
+            )
+        ]
     )
 
 
@@ -86,14 +127,31 @@ def build_cosine_warmup_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def maybe_apply_lora(model: nn.Module, lora_cfg: dict[str, Any] | None) -> tuple[nn.Module, bool]:
-    """Wrap CausalLM with 7-module PEFT LoRA if `lora_cfg.enabled` is True."""
+def maybe_apply_lora(
+    model: nn.Module,
+    lora_cfg: dict[str, Any] | None,
+    init_adapter_path: str | Path | None = None,
+) -> tuple[nn.Module, bool]:
+    """Wrap CausalLM with 7-module PEFT LoRA; optionally merge a Stage-1 Cold-Start adapter first."""
     if not lora_cfg or not bool(lora_cfg.get("enabled", False)):
         return model, False
     assert importlib.util.find_spec("peft") is not None, (
         "LoRA is enabled in config but `peft` is not installed (`pip install peft`)."
     )
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, PeftModel, get_peft_model
+
+    if init_adapter_path is not None:
+        adapter_dir = Path(init_adapter_path)
+        assert adapter_dir.is_dir(), f"Stage-1 init_lora_path directory does not exist: {adapter_dir}"
+        print(
+            f"[LoRA Relay] Merging Stage-1 Cold-Start adapter from {adapter_dir} into backbone (zero-extra-VRAM ref)...",
+            flush=True,
+        )
+        merged_peft = PeftModel.from_pretrained(model, str(adapter_dir))
+        model = merged_peft.merge_and_unload()
+        model.__dict__.pop("peft_config", None)
+        if hasattr(model, "_hf_peft_config_loaded"):
+            setattr(model, "_hf_peft_config_loaded", False)
 
     if bool(lora_cfg.get("gradient_checkpointing", False)) and hasattr(
         model, "gradient_checkpointing_enable"

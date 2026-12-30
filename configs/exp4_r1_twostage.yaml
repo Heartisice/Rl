@@ -1,0 +1,85 @@
+# Card 4 (Two-Stage DeepSeek-R1 Relay): 80-Step CoT Cold-Start DPO-SFT -> 120-Step Online DAPO + Dense Shaping
+experiment:
+  id: "exp4_r1_twostage"
+  title: "Card 4: Two-Stage DeepSeek-R1 Relay (80-Step CoT Cold-Start -> 120-Step Online DAPO + Dense)"
+  stages: ["base_eval", "dpo", "grpo"]
+
+industrial:
+  enabled: true
+  swanlab_project: "RL-MultiCard-GRPO-Study"
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-3B"
+  dtype: "bf16"
+  attn_implementation: "sdpa"
+  cache_dir: "hf_cache"
+
+lora:
+  enabled: true
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  gradient_checkpointing: false
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+dataset:
+  seed: 42
+  curriculum_order: false
+  gsm8k_train_count: 1200
+  countdown_train_count: 600
+  algebra_train_count: 600
+  gsm8k_test_count: 120
+  countdown_test_count: 60
+  algebra_test_count: 60
+  dpo_val_count: 200
+
+evaluation:
+  eval_batch_size: 32
+  max_prompt_len: 224
+  max_new_tokens: 256
+
+output:
+  output_dir: "outputs/multicard"
+  save_checkpoints: true
+
+dpo:
+  learning_rate: 2.5e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  num_steps: 80
+  batch_size: 8
+  grad_accum_steps: 2
+  beta: 0.10
+  label_smoothing: 0.02
+  sft_alpha: 0.20
+  max_seq_len: 448
+  logprob_chunk_size: 4
+  log_every: 5
+  eval_every: 80
+
+grpo:
+  learning_rate: 6.0e-6
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 120
+  batch_size: 6
+  group_size: 8
+  micro_batch_size: 8
+  gen_batch_size: 48
+  ppo_epochs: 2
+  max_prompt_len: 224
+  max_new_tokens: 256
+  temperature: 0.90
+  clip_eps: 0.20
+  clip_eps_high: 0.28
+  kl_beta: 0.02
+  norm_adv_by_std: true
+  filter_zero_std_groups: true
+  loss_norm_mode: "token_mean"
+  reward_mode: "dense_shaped"
+  stop_on_loop: true
+  init_lora_path: "outputs/multicard/checkpoints/dpo_final"
+  logprob_chunk_size: 4
+  log_every: 2
+  sample_log_every: 15
+  eval_every: 30
