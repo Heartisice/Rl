@@ -21,30 +21,53 @@
 ```text
 RL/
 ├── configs/
-│   ├── default.yaml              # 0.5B 快速入门配置（T4 / L4 / A100 通用）
-│   ├── industrial_a100.yaml      # 纯 Base 模型三大算法 (DPO / PPO / GRPO) 长训与前后对比配置
-│   ├── exp1_vanilla_grpo.yaml    # 消融实验 1：原始 Vanilla GRPO（对称裁剪 + 稀疏二值奖励对照）
-│   ├── exp2_drgrpo_fast.yaml     # 消融实验 2：Dr.GRPO 无长度偏置损失 + 5-gram 复读早停采样加速
-│   ├── exp3_dapo_dense.yaml      # 消融实验 3：DAPO 非对称裁剪 + 稠密过程/思维链格式奖励塑形
-│   └── exp4_r1_twostage.yaml     # 消融实验 4：DeepSeek-R1 二阶段冷启动接力（80步 CoT DPO -> 120步在线 GRPO）
+│   ├── default.yaml                  # 0.5B 快速入门配置（T4 / L4 / A100 / H100 通用）
+│   ├── industrial_a100.yaml          # 第 1 轮：纯 Base 模型三大算法 (DPO / PPO / GRPO) 前后对比配置
+│   ├── exp1_vanilla_grpo.yaml        # 第 2 轮消融 1：Vanilla GRPO 对照组
+│   ├── exp2_drgrpo_fast.yaml         # 第 2 轮消融 2：Dr.GRPO 无长度偏置 + 5-gram 复读早停 (1.35x 提速)
+│   ├── exp3_dapo_dense.yaml          # 第 2 轮消融 3：DAPO 非对称裁剪 + 稠密过程奖励
+│   ├── exp4_r1_twostage.yaml         # 第 2 轮消融 4：DeepSeek-R1 二阶段冷启动接力
+│   ├── w1_exp5_antihack_drgrpo.yaml  # 第 3 轮 Wave 1A：四重防伪反作弊 CoT + Dr.GRPO + Clip-Higher + G=8
+│   ├── w1_exp6_lossless_r1_dual.yaml # 第 3 轮 Wave 1B：无损双 LoRA 二阶段 R1 (0% BF16 合并损耗)
+│   ├── w1_exp7_entropy_tree_grpo.yaml# 第 3 轮 Wave 1C：高熵 KV 分叉树采样 (Peak-Entropy Tree Rollout)
+│   ├── w2_exp8_scale_0p5b_base.yaml  # 第 3 轮 Wave 2A：Pure-Base Scaling Law (0.5B Base)
+│   ├── w2_exp9_scale_3b_base.yaml    # 第 3 轮 Wave 2B：Pure-Base Scaling Law (3B Base + Fused Triton)
+│   ├── w3_exp10_infra_bench.yaml     # 第 3 轮 Wave 3A：RL x LLM Infra 算子与 Rollout 系统基准测试
+│   ├── w3_exp11_flagship_champion.yaml# 第 3 轮 Wave 3B：硬件自适应旗舰冲榜 (7B Base / 3B 无损双 LoRA R1)
+│   └── w4_exp12_long_horizon_300.yaml# 第 3 轮 Wave 4 ：300 步长程在线 RLVR 收敛动力学研究
 ├── docs/
-│   ├── A100_INDUSTRIAL_REPORT.md     # 第一轮实测报告：纯 Base 模型训练前 vs DPO vs PPO vs GRPO
-│   └── MULTICARD_RESEARCH_REPORT.md  # 第二轮实测报告：4 组 GRPO 消融、复读早停 1.35x 加速与 <think> 涌现对比
+│   ├── COMPREHENSIVE_EXPERIMENT_REPORT.md # 【总报告】跨三轮完整学术实验分析、图表解读与顶会创新点提炼
+│   ├── SHANGHAI_TRIP_DAILY_LOG.md         # 【实时成绩单】4 天全自动 8 波次云端实验实时日志与 SwanLab 链接
+│   ├── BEGINNER_CODE_GUIDE_RL.md          # 【小白精讲 1】零基础逐行读懂 DPO / PPO / GRPO / 反作弊 / 双 LoRA
+│   ├── BEGINNER_CODE_GUIDE_INFRA.md       # 【小白精讲 2】零基础逐行读懂 KV Cache / FlashAttention / PagedAttention / Triton / 高熵树采样
+│   ├── A100_INDUSTRIAL_REPORT.md          # 第一轮实测报告：纯 Base 训练前 vs DPO vs PPO vs GRPO
+│   ├── MULTICARD_RESEARCH_REPORT.md       # 第二轮实测报告：4 组 GRPO 消融、1.35x 提速与奖励黑客取证
+│   └── figures/                           # 300-DPI PNG 与矢量 PDF 科研图表（每次新波次完成自动刷新）
+├── paper/
+│   ├── main.tex                      # 双栏 NeurIPS / ICML / MLSys 风格 LaTeX 学术论文手稿
+│   └── figures/                      # 论文矢量插图
 ├── notebooks/
-│   └── colab_tutorial.ipynb      # Google Colab 交互式教程
+│   └── colab_tutorial.ipynb          # Google Colab 交互式教程
 ├── scripts/
-│   └── sync_swanlab.ps1          # 将回传的离线 swanlog 实验曲线一键同步至 SwanLab 云端
+│   ├── run_4day_campaign.ps1         # 4 天 8 波次全自动抢卡 (H100->A100->L4->T4)、续训、回传与推送总控
+│   ├── sync_and_log_experiment.py    # 自动同步 SwanLab 云端看板并更新 SHANGHAI_TRIP_DAILY_LOG.md
+│   └── plot_all_experiments.py       # 自动汇总全轮次 JSON 曲线渲染高分辨率科研图表
 ├── src/
 │   ├── __init__.py
-│   ├── common.py                 # 模型加载、分块 Logprobs、带 </answer> 早停的分批采样
-│   ├── datasets_industrial.py    # R1-Zero Base 提示模板、GSM8K/Countdown/代数数据集与严格+宽松校验器
-│   ├── evaluator.py              # 240 道未见测试集批量贪心 Pass@1 评估器（输出定量指标与同题定性样本）
-│   ├── tracker.py                # 余弦退火预热调度、7 模块 LoRA 封装与 SwanLab (Cloud/Local) 追踪器
-│   ├── dpo.py                    # DPO / RPO 训练器
-│   ├── ppo.py                    # Curriculum PPO 训练器
-│   ├── grpo.py                   # GRPO / DAPO 训练器
-│   └── run_campaign.py           # 分阶段编排运行与训练前后对比报告自动生成器
-├── colab_industrial_job.py       # Colab 可见终端托管长程训练入口（支持 A100 -> L4 -> T4 自适应）
+│   ├── fused_ops.py                  # Triton 在线 Softmax 分块词表对数概率与原地反向梯度 + 融合 GRPO Loss
+│   ├── infra_rollout.py              # 前缀 KV 广播活跃行压缩 + 香农熵峰值 KV 分叉树采样 (Tree Rollout)
+│   ├── benchmark_infra.py            # RL x LLM Infra 算子显存与 Rollout 吞吐端到端基准测试器
+│   ├── common.py                     # 模型加载、多后端 Logprobs、带 </answer> 与 5-gram 早停的分批采样
+│   ├── datasets_industrial.py        # GSM8K / 3->4 数字 Countdown / 代数数据集与四重防伪反作弊校验器
+│   ├── evaluator.py                  # 240 道盲测集贪心 Pass@1 + 真实无作弊 CoT 率评估器
+│   ├── tracker.py                    # 无损双 LoRA 接力封装、5-gram 死循环检测与 SwanLab 追踪器
+│   ├── dpo.py                        # DPO + RPO-SFT 训练器
+│   ├── ppo.py                        # Curriculum PPO 训练器
+│   ├── grpo.py                       # GRPO / Dr.GRPO / DAPO 训练器
+│   └── run_campaign.py               # 分阶段编排运行与训练前后对比报告生成器
+├── colab_4day_job.py                 # 4 天全自动硬件自适应云端训练入口 (H100 / A100 / L4 / T4)
+├── colab_multicard_job.py            # 多卡消融托管入口
+├── colab_industrial_job.py           # 第一轮基准托管入口
 ├── .gitignore
 ├── GEMINI.md
 ├── README.md

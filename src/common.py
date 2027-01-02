@@ -18,6 +18,7 @@ from transformers import (
     Qwen2ForCausalLM,
 )
 
+from src.fused_ops import extract_causal_backbone_and_head, fused_linear_logprobs
 from src.tracker import build_answer_stopping_criteria, detect_ngram_loop_cutoff
 
 _ANS_RE = re.compile(r"<answer>\s*([-+]?\d+)\s*</answer>")
@@ -46,6 +47,8 @@ class RolloutSamples:
     num_generated_tokens: int
     rollout_latency_s: float = 0.0
     loop_truncated_count: int = 0
+    kv_tokens_reused: int = 0
+    mean_fork_entropy: float = 0.0
 
 
 class TinyByteTokenizer:
@@ -154,18 +157,49 @@ def compute_completion_logprobs(
     attention_mask: torch.Tensor,
     prompt_len: int,
     chunk_size: int = 0,
+    logprob_mode: str = "chunked_ce",
+    tile_tokens: int = 256,
 ) -> torch.Tensor:
-    """Compute per-token completion logprobs `log pi(a_t | s_t)` (`[N, C]`) with optional micro-chunking.
+    """Compute per-token completion logprobs `log pi(a_t | s_t)` (`[N, C]`) across 3 memory modes.
 
-    Using `-F.cross_entropy` in slices of `chunk_size` rows avoids materializing the full
-    `[N, P + C, 151936]` float32 vocabulary logits tensor on large batches.
+    - `chunked_ce`: Micro-chunked `model(...).logits` + `-F.cross_entropy`.
+    - `fused_tiled` / `fused_triton`: Unwraps `(backbone, lm_head)`, slices ONLY completion hidden
+      states `[chunk, C, D]` (skipping prompt `lm_head` projection), and runs tiled online-softmax
+      gather (`Triton` kernel on CUDA when `fused_triton`, saving >2 GB peak logits VRAM).
     """
+    assert logprob_mode in {"chunked_ce", "fused_tiled", "fused_triton"}, (
+        f"Unknown logprob_mode: {logprob_mode}"
+    )
     total_rows, total_len = input_ids.shape
     comp_len = total_len - prompt_len
     assert comp_len > 0, f"total_len ({total_len}) must exceed prompt_len ({prompt_len})"
 
     step = total_rows if chunk_size <= 0 else chunk_size
     out_chunks: list[torch.Tensor] = []
+
+    if logprob_mode in {"fused_tiled", "fused_triton"}:
+        backbone, lm_head = extract_causal_backbone_and_head(model)
+        use_triton = logprob_mode == "fused_triton"
+        for start in range(0, total_rows, step):
+            end = min(start + step, total_rows)
+            b_out = backbone(
+                input_ids=input_ids[start:end],
+                attention_mask=attention_mask[start:end],
+                use_cache=False,
+            )
+            comp_hidden = b_out.last_hidden_state[:, prompt_len - 1 : total_len - 1, :]
+            targets = input_ids[start:end, prompt_len:total_len]
+            lp_chunk = fused_linear_logprobs(
+                comp_hidden,
+                lm_head.weight,
+                targets,
+                bias=lm_head.bias,
+                tile_tokens=tile_tokens,
+                use_triton=use_triton,
+            )
+            out_chunks.append(lp_chunk)
+        return torch.cat(out_chunks, dim=0)
+
     for start in range(0, total_rows, step):
         end = min(start + step, total_rows)
         logits = model(

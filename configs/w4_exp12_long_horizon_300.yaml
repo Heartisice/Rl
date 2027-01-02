@@ -1,0 +1,74 @@
+# Wave 4: Extended 300-Step Long-Horizon Online RLVR Convergence & KL Stability Study
+experiment:
+  id: "exp12_long_horizon_300"
+  title: "Wave 4: Long-Horizon 300-Step Online RLVR Convergence & Entropy-Tree Exploration Study"
+  stages: ["base_eval", "grpo"]
+  respect_explicit_model: false
+
+industrial:
+  enabled: true
+  swanlab_project: "RL-4Day-Shanghai-Research"
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-3B"
+  dtype: "bf16"
+  attn_implementation: "sdpa"
+  cache_dir: "hf_cache"
+
+lora:
+  enabled: true
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  gradient_checkpointing: true
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+dataset:
+  seed: 42
+  curriculum_order: false
+  countdown_bridge_ratio: 0.35
+  gsm8k_train_count: 1200
+  countdown_train_count: 600
+  algebra_train_count: 600
+  gsm8k_test_count: 120
+  countdown_test_count: 60
+  algebra_test_count: 60
+  dpo_val_count: 200
+
+evaluation:
+  eval_batch_size: 24
+  max_prompt_len: 224
+  max_new_tokens: 288
+
+output:
+  output_dir: "outputs/campaign4d"
+  save_checkpoints: true
+
+grpo:
+  learning_rate: 8.5e-6
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 300
+  batch_size: 4
+  group_size: 8
+  micro_batch_size: 4
+  gen_batch_size: 24
+  ppo_epochs: 2
+  max_prompt_len: 224
+  max_new_tokens: 288
+  temperature: 0.90
+  clip_eps: 0.20
+  clip_eps_high: 0.28
+  kl_beta: 0.02
+  norm_adv_by_std: false
+  filter_zero_std_groups: true
+  loss_norm_mode: "dr_grpo_fixed"
+  reward_mode: "anti_hack"
+  rollout_mode: "entropy_tree"
+  logprob_mode: "fused_triton"
+  use_triton_loss: true
+  stop_on_loop: true
+  logprob_chunk_size: 2
+  log_every: 3
+  sample_log_every: 20
+  eval_every: 30

@@ -90,12 +90,16 @@ def evaluate_reasoning_suite(
     overall_acc = float(outcome.accuracies.mean().item())
     lenient_acc = float(outcome.lenient_accuracies.mean().item())
     format_rate = float(outcome.format_valid.mean().item())
+    genuine_cot_rate = (
+        float(outcome.genuine_cot.mean().item()) if outcome.genuine_cot is not None else 0.0
+    )
     mean_reward = float(outcome.rewards.mean().item())
 
     scalar_metrics: dict[str, float] = {
         "eval/overall_pass_at_1": round(overall_acc, 4),
         "eval/lenient_pass_at_1": round(lenient_acc, 4),
         "eval/format_compliance": round(format_rate, 4),
+        "eval/genuine_cot_rate": round(genuine_cot_rate, 4),
         "eval/reward_mean": round(mean_reward, 4),
         "eval/mean_response_tokens": round(total_gen_tokens / len(test_problems), 2),
         "eval/tok_per_s": round(total_gen_tokens / max(elapsed_s, 1e-6), 1),
@@ -118,6 +122,9 @@ def evaluate_reasoning_suite(
                     "strict_correct": bool(outcome.accuracies[idx].item() > 0.5),
                     "lenient_correct": bool(outcome.lenient_accuracies[idx].item() > 0.5),
                     "format_valid": bool(outcome.format_valid[idx].item() > 0.5),
+                    "genuine_cot": bool(
+                        outcome.genuine_cot[idx].item() > 0.5 if outcome.genuine_cot is not None else False
+                    ),
                     "prompt": p.prompt,
                     "completion": all_completions[idx],
                 }

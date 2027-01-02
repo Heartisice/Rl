@@ -30,6 +30,8 @@ from src.common import (
 )
 from src.datasets_industrial import build_reasoning_splits, score_reasoning_batch
 from src.evaluator import evaluate_reasoning_suite
+from src.fused_ops import HAS_TRITON, triton_grpo_asymmetric_loss_sum
+from src.infra_rollout import sample_prefix_cached_rollouts, sample_tree_rollouts
 from src.tracker import (
     ExperimentTracker,
     build_cosine_warmup_scheduler,
@@ -115,8 +117,13 @@ def run_grpo(
     reward_mode = str(grpo_cfg.get("reward_mode", "standard"))
     loss_norm_mode = str(grpo_cfg.get("loss_norm_mode", "token_mean"))
     stop_on_loop = bool(grpo_cfg.get("stop_on_loop", False))
+    rollout_mode = str(grpo_cfg.get("rollout_mode", "standard"))
+    logprob_mode = str(grpo_cfg.get("logprob_mode", "chunked_ce"))
+    use_triton_loss = bool(grpo_cfg.get("use_triton_loss", False))
+    lora_relay_mode = str(grpo_cfg.get("lora_relay_mode", "merge"))
     init_lora_path = grpo_cfg.get("init_lora_path")
     assert loss_norm_mode in {"token_mean", "dr_grpo_fixed"}, f"Unknown loss_norm_mode: {loss_norm_mode}"
+    assert rollout_mode in {"standard", "prefix_kv", "entropy_tree"}, f"Unknown rollout_mode: {rollout_mode}"
     chunk_size = int(grpo_cfg.get("logprob_chunk_size", 4))
     eval_every = int(grpo_cfg.get("eval_every", 0))
 
@@ -125,8 +132,12 @@ def run_grpo(
 
     base_model, tokenizer, device = load_model_and_tokenizer(model_cfg, synthetic_tiny=synthetic_tiny)
     policy_model, use_lora = maybe_apply_lora(
-        base_model, cfg.get("lora"), init_adapter_path=init_lora_path
+        base_model,
+        cfg.get("lora"),
+        init_adapter_path=init_lora_path,
+        relay_mode=lora_relay_mode,
     )
+    has_dual_ref = bool(getattr(policy_model, "_has_dual_ref_adapter", False))
 
     if use_lora:
         ref_model = None
@@ -172,7 +183,8 @@ def run_grpo(
     print(
         f"=== Running GRPO ({num_steps} steps, B={batch_size}, G={group_size}, "
         f"clip=[{1.0 - clip_eps_low:.2f}, {1.0 + clip_eps_high:.2f}], norm={loss_norm_mode}, "
-        f"reward={reward_mode}, loop_stop={stop_on_loop}, warmstart={bool(init_lora_path)}, device={device}) ===",
+        f"reward={reward_mode}, rollout={rollout_mode}, logprob={logprob_mode}, "
+        f"loop_stop={stop_on_loop}, warmstart={bool(init_lora_path)} ({lora_relay_mode}), device={device}) ===",
         flush=True,
     )
 
@@ -240,18 +252,43 @@ def run_grpo(
             toy_tasks = get_toy_math_tasks(batch_size=batch_size, step_idx=step - 1)
             prompts = [t.prompt for t in toy_tasks]
 
-        rollout = sample_rollouts(
-            policy_model,
-            tokenizer,
-            prompts,
-            max_prompt_len=int(grpo_cfg["max_prompt_len"]),
-            max_new_tokens=int(grpo_cfg["max_new_tokens"]),
-            temperature=float(grpo_cfg["temperature"]),
-            group_size=group_size,
-            gen_batch_size=int(grpo_cfg.get("gen_batch_size", 32)),
-            stop_on_answer_tag=True,
-            stop_on_loop=stop_on_loop,
-        )
+        if rollout_mode == "entropy_tree" and group_size >= 2:
+            rollout = sample_tree_rollouts(
+                policy_model,
+                tokenizer,
+                prompts,
+                max_prompt_len=int(grpo_cfg["max_prompt_len"]),
+                max_new_tokens=int(grpo_cfg["max_new_tokens"]),
+                temperature=float(grpo_cfg["temperature"]),
+                group_size=group_size,
+                stop_on_answer_tag=True,
+                stop_on_loop=stop_on_loop,
+            )
+        elif rollout_mode == "prefix_kv":
+            rollout = sample_prefix_cached_rollouts(
+                policy_model,
+                tokenizer,
+                prompts,
+                max_prompt_len=int(grpo_cfg["max_prompt_len"]),
+                max_new_tokens=int(grpo_cfg["max_new_tokens"]),
+                temperature=float(grpo_cfg["temperature"]),
+                group_size=group_size,
+                stop_on_answer_tag=True,
+                stop_on_loop=stop_on_loop,
+            )
+        else:
+            rollout = sample_rollouts(
+                policy_model,
+                tokenizer,
+                prompts,
+                max_prompt_len=int(grpo_cfg["max_prompt_len"]),
+                max_new_tokens=int(grpo_cfg["max_new_tokens"]),
+                temperature=float(grpo_cfg["temperature"]),
+                group_size=group_size,
+                gen_batch_size=int(grpo_cfg.get("gen_batch_size", 32)),
+                stop_on_answer_tag=True,
+                stop_on_loop=stop_on_loop,
+            )
 
         if industrial:
             ver = score_reasoning_batch(
@@ -260,10 +297,12 @@ def run_grpo(
             rewards = ver.rewards.to(device)
             acc_mean = float(ver.accuracies.mean().item())
             fmt_mean = float(ver.format_valid.mean().item())
+            gen_cot_mean = float(ver.genuine_cot.mean().item()) if ver.genuine_cot is not None else fmt_mean
         else:
             rewards = score_math_completions(toy_tasks, rollout.completions, group_size=group_size).to(device)
             acc_mean = float((rewards >= 1.0).to(torch.float32).mean().item())
             fmt_mean = float((rewards >= 0.1).to(torch.float32).mean().item())
+            gen_cot_mean = fmt_mean
 
         advantages, active_mask, mean_std, zero_frac = compute_grpo_group_stats(
             rewards, group_size=group_size, norm_by_std=norm_by_std
@@ -282,17 +321,45 @@ def run_grpo(
         policy_model.eval()
         with torch.no_grad():
             old_logprobs = compute_completion_logprobs(
-                policy_model, train_ids, train_attn, rollout.prompt_len, chunk_size=chunk_size
+                policy_model,
+                train_ids,
+                train_attn,
+                rollout.prompt_len,
+                chunk_size=chunk_size,
+                logprob_mode=logprob_mode,
             )
-            if use_lora:
+            if use_lora and has_dual_ref:
+                policy_model.set_adapter("ref_stage1")
+                ref_logprobs = compute_completion_logprobs(
+                    policy_model,
+                    train_ids,
+                    train_attn,
+                    rollout.prompt_len,
+                    chunk_size=chunk_size,
+                    logprob_mode=logprob_mode,
+                )
+                policy_model.set_adapter("default")
+                for p in trainable_params:
+                    p.requires_grad_(True)
+            elif use_lora:
                 with policy_model.disable_adapter():
                     ref_logprobs = compute_completion_logprobs(
-                        policy_model, train_ids, train_attn, rollout.prompt_len, chunk_size=chunk_size
+                        policy_model,
+                        train_ids,
+                        train_attn,
+                        rollout.prompt_len,
+                        chunk_size=chunk_size,
+                        logprob_mode=logprob_mode,
                     )
             else:
                 assert ref_model is not None
                 ref_logprobs = compute_completion_logprobs(
-                    ref_model, train_ids, train_attn, rollout.prompt_len, chunk_size=chunk_size
+                    ref_model,
+                    train_ids,
+                    train_attn,
+                    rollout.prompt_len,
+                    chunk_size=chunk_size,
+                    logprob_mode=logprob_mode,
                 )
 
         policy_model.train()
@@ -325,8 +392,14 @@ def run_grpo(
                     train_attn[start:end],
                     rollout.prompt_len,
                     chunk_size=chunk_size,
+                    logprob_mode=logprob_mode,
                 )
-                l_sum, kl_sum, c_sum = grpo_asymmetric_token_loss_sum(
+                loss_fn = (
+                    triton_grpo_asymmetric_loss_sum
+                    if (use_triton_loss and HAS_TRITON and cur_lp.is_cuda)
+                    else grpo_asymmetric_token_loss_sum
+                )
+                l_sum, kl_sum, c_sum = loss_fn(
                     cur_logprobs=cur_lp,
                     old_logprobs=old_logprobs[start:end],
                     ref_logprobs=ref_logprobs[start:end],
@@ -357,6 +430,7 @@ def run_grpo(
             "grpo/reward_mean": round(float(rewards.mean().item()), 4),
             "grpo/accuracy": round(acc_mean, 4),
             "grpo/format_valid": round(fmt_mean, 4),
+            "grpo/genuine_cot_rate": round(gen_cot_mean, 4),
             "grpo/loss": round(loss_val, 5),
             "grpo/kl": round(kl_val, 4),
             "grpo/clip_frac": round(clip_frac_val, 4),
@@ -364,6 +438,8 @@ def run_grpo(
             "grpo/zero_adv_group_frac": round(zero_frac, 4),
             "grpo/response_len": round(rollout.num_generated_tokens / total_rollout_seqs, 2),
             "grpo/loop_trunc_frac": round(rollout.loop_truncated_count / total_rollout_seqs, 4),
+            "grpo/kv_tokens_reused": rollout.kv_tokens_reused,
+            "grpo/fork_entropy": rollout.mean_fork_entropy,
             "grpo/grad_norm": round(grad_norm, 4),
             "grpo/lr": scheduler.get_last_lr()[0],
             "perf/tok_per_s": round(rollout.num_generated_tokens / max(dt, 1e-6), 1),
@@ -436,7 +512,10 @@ def run_grpo(
     if use_lora and bool(cfg.get("output", {}).get("save_checkpoints", False)):
         ckpt_dir = out_dir / "checkpoints" / "grpo_final"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        policy_model.save_pretrained(ckpt_dir)
+        if has_dual_ref:
+            policy_model.save_pretrained(ckpt_dir, selected_adapters=["default"])
+        else:
+            policy_model.save_pretrained(ckpt_dir)
         print(f"Saved GRPO LoRA checkpoint to {ckpt_dir}", flush=True)
 
     out_file = tracker.save_and_close("grpo_metrics.json", extra={"final_eval_samples": latest_samples})

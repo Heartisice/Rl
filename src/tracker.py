@@ -131,14 +131,48 @@ def maybe_apply_lora(
     model: nn.Module,
     lora_cfg: dict[str, Any] | None,
     init_adapter_path: str | Path | None = None,
+    relay_mode: str = "merge",
 ) -> tuple[nn.Module, bool]:
-    """Wrap CausalLM with 7-module PEFT LoRA; optionally merge a Stage-1 Cold-Start adapter first."""
+    """Wrap CausalLM with 7-module PEFT LoRA; supports both `merge` and lossless `dual_adapter` Stage-1 relay."""
     if not lora_cfg or not bool(lora_cfg.get("enabled", False)):
         return model, False
     assert importlib.util.find_spec("peft") is not None, (
         "LoRA is enabled in config but `peft` is not installed (`pip install peft`)."
     )
+    assert relay_mode in {"merge", "dual_adapter"}, f"Unknown relay_mode: {relay_mode}"
     from peft import LoraConfig, PeftModel, get_peft_model
+
+    use_grad_ckpt = bool(lora_cfg.get("gradient_checkpointing", False))
+
+    if init_adapter_path is not None and relay_mode == "dual_adapter":
+        adapter_dir = Path(init_adapter_path)
+        assert adapter_dir.is_dir(), f"Stage-1 init_lora_path directory does not exist: {adapter_dir}"
+        if use_grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
+        print(
+            f"[LoRA Lossless Dual-Adapter Relay] Loading trainable FP32 'default' + frozen 'ref_stage1' from {adapter_dir} (0% BF16 merge loss!)...",
+            flush=True,
+        )
+        wrapped = PeftModel.from_pretrained(
+            model, str(adapter_dir), adapter_name="default", is_trainable=True
+        )
+        wrapped.load_adapter(str(adapter_dir), adapter_name="ref_stage1", is_trainable=False)
+        wrapped.set_adapter("default")
+        for name, param in wrapped.named_parameters():
+            if ".default." in name:
+                param.requires_grad_(True)
+            elif ".ref_stage1." in name:
+                param.requires_grad_(False)
+        setattr(wrapped, "_has_dual_ref_adapter", True)
+        trainable = sum(p.numel() for p in wrapped.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in wrapped.parameters())
+        print(
+            f"[LoRA Dual-Adapter] Trainable parameters ('default'): {trainable:,} / {total:,} ({100.0 * trainable / total:.2f}%)",
+            flush=True,
+        )
+        return wrapped, True
 
     if init_adapter_path is not None:
         adapter_dir = Path(init_adapter_path)
@@ -153,9 +187,7 @@ def maybe_apply_lora(
         if hasattr(model, "_hf_peft_config_loaded"):
             setattr(model, "_hf_peft_config_loaded", False)
 
-    if bool(lora_cfg.get("gradient_checkpointing", False)) and hasattr(
-        model, "gradient_checkpointing_enable"
-    ):
+    if use_grad_ckpt and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
@@ -173,6 +205,7 @@ def maybe_apply_lora(
         task_type="CAUSAL_LM",
     )
     wrapped = get_peft_model(model, peft_config)
+    setattr(wrapped, "_has_dual_ref_adapter", False)
     trainable = sum(p.numel() for p in wrapped.parameters() if p.requires_grad)
     total = sum(p.numel() for p in wrapped.parameters())
     print(

@@ -1,0 +1,45 @@
+# Wave 3A: RL x LLM Infra End-to-End Systems & Triton Kernel Benchmark
+experiment:
+  id: "exp10_infra_systems_bench"
+  title: "Wave 3A: RL x LLM Infra Systems Benchmark (Triton Fused Logprobs/Loss + Prefix KV + High-Entropy Tree Rollout)"
+  stages: ["infra_bench"]
+  respect_explicit_model: false
+
+industrial:
+  enabled: true
+  swanlab_project: "RL-4Day-Shanghai-Research"
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-3B"
+  dtype: "bf16"
+  attn_implementation: "sdpa"
+  cache_dir: "hf_cache"
+
+lora:
+  enabled: true
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  gradient_checkpointing: false
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+dataset:
+  seed: 42
+  curriculum_order: false
+  gsm8k_train_count: 120
+  countdown_train_count: 60
+  algebra_train_count: 60
+  gsm8k_test_count: 30
+  countdown_test_count: 15
+  algebra_test_count: 15
+
+output:
+  output_dir: "outputs/campaign4d"
+  save_checkpoints: false
+
+infra_bench:
+  num_prompts: 4
+  max_prompt_len: 224
+  max_new_tokens: 224
+  group_sizes: [4, 8]
+  kernel_iters: 4

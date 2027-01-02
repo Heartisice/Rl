@@ -1,0 +1,91 @@
+# Wave 1B: Lossless Dual-Adapter Two-Stage DeepSeek-R1 Pipeline (0% BF16 Merge Loss + Anti-Hack Online RL)
+experiment:
+  id: "exp6_lossless_r1_dual"
+  title: "Wave 1B: Lossless Dual-Adapter Two-Stage R1 (100-Step CoT Cold-Start -> 140-Step Dual-LoRA Dr.GRPO + Clip-Higher + Anti-Hack)"
+  stages: ["base_eval", "dpo", "grpo"]
+  respect_explicit_model: true
+
+industrial:
+  enabled: true
+  swanlab_project: "RL-4Day-Shanghai-Research"
+
+model:
+  model_name_or_path: "Qwen/Qwen2.5-1.5B"
+  dtype: "bf16"
+  attn_implementation: "sdpa"
+  cache_dir: "hf_cache"
+
+lora:
+  enabled: true
+  r: 32
+  alpha: 64
+  dropout: 0.05
+  gradient_checkpointing: false
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+dataset:
+  seed: 42
+  curriculum_order: false
+  countdown_bridge_ratio: 0.35
+  gsm8k_train_count: 1200
+  countdown_train_count: 600
+  algebra_train_count: 600
+  gsm8k_test_count: 120
+  countdown_test_count: 60
+  algebra_test_count: 60
+  dpo_val_count: 200
+
+evaluation:
+  eval_batch_size: 32
+  max_prompt_len: 224
+  max_new_tokens: 288
+
+output:
+  output_dir: "outputs/campaign4d"
+  save_checkpoints: true
+
+dpo:
+  learning_rate: 2.5e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  num_steps: 100
+  batch_size: 8
+  grad_accum_steps: 2
+  beta: 0.10
+  label_smoothing: 0.02
+  sft_alpha: 0.30
+  max_seq_len: 448
+  logprob_chunk_size: 4
+  log_every: 5
+  eval_every: 50
+
+grpo:
+  learning_rate: 8.0e-6
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  num_steps: 140
+  batch_size: 4
+  group_size: 8
+  micro_batch_size: 8
+  gen_batch_size: 32
+  ppo_epochs: 2
+  max_prompt_len: 224
+  max_new_tokens: 288
+  temperature: 0.90
+  clip_eps: 0.20
+  clip_eps_high: 0.28
+  kl_beta: 0.015
+  norm_adv_by_std: false
+  filter_zero_std_groups: true
+  loss_norm_mode: "dr_grpo_fixed"
+  reward_mode: "anti_hack"
+  rollout_mode: "prefix_kv"
+  logprob_mode: "fused_triton"
+  use_triton_loss: true
+  stop_on_loop: true
+  lora_relay_mode: "dual_adapter"
+  init_lora_path: "outputs/campaign4d/checkpoints/dpo_final"
+  logprob_chunk_size: 4
+  log_every: 2
+  sample_log_every: 15
+  eval_every: 35
